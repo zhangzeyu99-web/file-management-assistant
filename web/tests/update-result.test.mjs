@@ -184,6 +184,18 @@ function elements(node, type) {
   return [...(node.type === type ? [node] : []), ...elements(node.props?.children, type)];
 }
 
+test("history groups only earlier attempts of the same update and keeps their links", () => {
+  const original = {kind: "update", id: "a", created_at: 1, status: "partial"};
+  const retry = {...original, id: "b", created_at: 2, input: {retry_of: "a"}};
+  const final = {...original, id: "c", created_at: 3, status: "completed", input: {retry_of: "b"}};
+  const independent = {...original, id: "d", created_at: 3};
+  const preview = {...original, id: "e", kind: "update_preview"};
+  const rows = helpers.groupUpdateAttempts([final, independent, retry, original, preview]);
+  assert.deepEqual(rows, [{job: final, attempts: [retry, original]}, {job: independent, attempts: []}]);
+  const running = {...original, status: "running"};
+  assert.ok(helpers.groupUpdateAttempts([retry, running]).some(row => row.job === running));
+});
+
 test("old receipt defaults to the newer result, hides old failures and never retries the superseded attempt", () => {
   const old = {id: "original", status: "partial", created_at: 1, result: {notes: [], errors: [{source: "旧来源", error: "旧技术错误"}]}};
   const retry = {id: "retry", status: "partial", created_at: 2, input: {retry_of: old.id}};

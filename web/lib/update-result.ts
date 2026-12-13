@@ -39,6 +39,23 @@ export function latestUpdateAttempt(job: UpdateJob, jobs: UpdateJob[]) {
     .reduce((latest, item) => jobTime(item) > jobTime(latest) ? item : latest, job);
 }
 
+// Only a recorded retry can replace a finished attempt. Jobs on the same
+// day may have unrelated sources, even if they saved the same notes.
+export function groupUpdateAttempts<T extends UpdateJob>(jobs: T[]) {
+  const previous = new Map<string, T[]>();
+  const visible = jobs.filter(job => {
+    if (job.kind === "update_preview") return false;
+    if (job.kind !== "update" || !["completed", "partial", "failed", "cancelled"].includes(job.status)) return true;
+    const latest = latestUpdateAttempt(job, jobs);
+    if (latest.id === job.id) return true;
+    const attempts = previous.get(latest.id) || [];
+    attempts.push(job);
+    previous.set(latest.id, attempts);
+    return false;
+  });
+  return visible.map(job => ({ job, attempts: previous.get(job.id) || [] }));
+}
+
 function sourceLabel(value: unknown) {
   const source = typeof value === "string" ? value : String(record(value).title || record(value).name || record(value).path || "");
   if (/^https?:\/\//i.test(source)) return "在线文档";

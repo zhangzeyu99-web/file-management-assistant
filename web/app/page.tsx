@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
-import { Archive, ArrowDownToLine, ArrowLeft, ArrowRight, BookOpen, CircleHelp, PanelLeft, Sparkles, Check, CheckCircle2, ChevronRight, Clock3, Copy, FilePlus2, FileText, FolderOpen, History, Home, Layers3, Loader2, Menu, Plus, RefreshCw, Search, Upload, X } from "lucide-react";
+import { Archive, ArrowDown, ArrowDownToLine, ArrowLeft, ArrowRight, BookOpen, CircleHelp, PanelLeft, Check, CheckCircle2, ChevronRight, Clock3, Copy, FilePlus2, FileText, FolderOpen, History, Home, Layers3, Loader2, Menu, Plus, RefreshCw, Search, Upload, X } from "lucide-react";
 import Markdown, { answerForExport, citationHref, citationTitle, safeLink } from "@/components/Markdown";
 import { ProjectOverview, RecentNotes, TopicDirectory, TopicDot } from "@/components/KnowledgeOverview";
 import { answerModelLabel, buildOverview, projectEvidence, type CategoryFilter, type Topic } from "@/lib/overview";
@@ -12,7 +12,7 @@ import RecoveryNotice from "@/components/RecoveryNotice";
 import HelpPanel from "@/components/HelpPanel";
 import { readJsonResponse, userIssue, type UserIssue } from "@/lib/user-errors";
 import { groupJobNotes, locateNoteAnchorWhenReady } from "@/lib/knowledge";
-import { submitSummarySelection, updateJobView, updateResultView, updateStatusText } from "@/lib/update-result";
+import { groupUpdateAttempts, submitSummarySelection, updateJobView, updateResultView, updateStatusText } from "@/lib/update-result";
 
 type ThreadLink = { url: string; label: string; thread_id?: string };
 type Source = {
@@ -108,13 +108,14 @@ function download(text: string, filename = "接续内容.md") {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-function SearchBox({ query, setQuery, searching, inputRef, onSubmit }: {
+function SearchBox({ query, setQuery, searching, inputRef, onSubmit, compact }: {
+  compact: boolean;
   query: string; setQuery: (value: string) => void; searching: boolean;
   inputRef: RefObject<HTMLInputElement | null>; onSubmit: (event: FormEvent) => void;
 }) {
   return <form className="search-box" onSubmit={onSubmit}><Search size={21} aria-hidden="true" />
-    <input ref={inputRef} aria-label="搜索问题或关键词" placeholder="搜笔记或提问" value={query} onChange={event => setQuery(event.target.value)} />
-    {query ? <button type="button" aria-label="清空搜索" className="clear-query" onClick={() => { setQuery(""); inputRef.current?.focus(); }}><X size={15}/></button> : <kbd>Ctrl K</kbd>}
+    <input ref={inputRef} aria-label="搜索问题或关键词" placeholder={compact ? "搜笔记" : "项目名、问题或关键词"} value={query} onChange={event => setQuery(event.target.value)} />
+    {query ? <button type="button" aria-label="清空搜索" className="clear-query" onClick={() => { setQuery(""); inputRef.current?.focus(); }}><X size={15}/></button> : null}
     <button type="submit" className="search-submit" aria-label="搜索资料" disabled={searching}>{searching ? <Loader2 size={18} className="spin" /> : null}<span>{searching ? "查找中" : "查找"}</span></button>
   </form>;
 }
@@ -571,28 +572,41 @@ export default function Workspace() {
     updateStatus?.endsWith("轮次待补") ? `查看 ${updateStatus}` : "查看待补范围";
   const pendingNames = lastResult?.pending.slice(0, 2).map(item => item.source).join("、");
   const overviewHome = route.kind === "home";
+  const largeSearch = overviewHome || route.kind === "search";
+  const commonTopics = useMemo(() => Array.from(index.groups)
+    .sort((a, b) => b[1].length - a[1].length).slice(0, 3).map(([group]) => group), [index]);
   const viewTitle = ({ home: "知识总览", projects: "知识目录", project: project?.title || "项目", updates: "更新记录", job: KINDS[currentJob?.kind || ""] || "任务记录", search: "搜索结果", note: "阅读资料", context: "准备接续", migration: "备份与迁移", help:"故障处理" } as Record<string, string>)[route.kind] || "知识总览";
-  const historyRows = useMemo(() => route.kind === "updates" ? jobs.filter(job => job.kind !== "update_preview").map(job => {
+  const historyRows = useMemo(() => route.kind === "updates" ? groupUpdateAttempts(jobs).map(({job, attempts}) => {
     const view = job.kind === "update" ? updateJobView(job, jobs) : undefined;
     const label = view ? updateStatusText(job, jobs, view) : STATUS[job.status] || job.status;
     const state = !TERMINAL.has(job.status) ? "进行中" : view?.superseded ? "已补跑"
       : job.status === "completed" && !view?.pending.length ? "已完成"
       : job.status === "cancelled" ? "已取消" : "待处理";
+    const saved = view?.noteCount || view?.notes.length || 0;
+    const title = view && saved ? `已保存 ${saved} 篇笔记` : KINDS[job.kind] || job.kind;
     const detail = view
-      ? [view.noteCount ? `已保存 ${view.noteCount} 篇` : "", view.notes[0]?.title || view.pending[0]?.source].filter(Boolean).join(" · ") || view.summary
+      ? view.notes[0]?.title || view.pending[0]?.source || (saved ? "" : view.summary)
       : job.input?.title || job.input?.filename || job.input?.query || job.stage;
     const date = when(job.updated_at || job.created_at);
-    const title = job.kind === "update" && date.includes(" ") ? `${date.split(" ")[0]} 总结` : KINDS[job.kind] || job.kind;
-    return { job, label, state, detail, title, date };
+    return { job, attempts, label, state, detail: detail === label || detail === title ? "" : detail, title, date };
   }) : [], [jobs, route.kind]);
   const filteredHistory = historyRows.filter(row => historyFilter === "全部" || row.state === historyFilter);
-  const searchBox = <SearchBox query={query} setQuery={setQuery} searching={searching} inputRef={inputRef} onSubmit={submitSearch} />;
+  const searchBox = <SearchBox compact={!largeSearch} query={query} setQuery={setQuery} searching={searching} inputRef={inputRef} onSubmit={submitSearch} />;
 
-  function threadLinks(links: ThreadLink[] = []) {
+  function threadLinks(links: ThreadLink[] = [], limit = 4) {
     const safe = links.filter(link => safeLink(link.url));
     if (!safe.length) return null;
-    return <div className="thread-links">{safe.slice(0, 4).map(link => <span key={link.url}><a href={link.url}>{link.label || "打开原对话"} <ArrowRight size={13} /></a><button className="icon-button" title="复制原对话地址" aria-label="复制原对话地址" onClick={() => void copy(link.url)}><Copy size={13} /></button></span>)}
-      {safe.length > 4 && <details><summary>另外 {safe.length - 4} 个原对话</summary>{safe.slice(4).map(link => <a href={link.url} key={link.url}>{link.label || link.thread_id}</a>)}</details>}</div>;
+    const renderLink = (link: ThreadLink) => <span key={link.url}>
+      <a href={link.url}>{link.label || "打开原对话"} <ArrowRight size={13} /></a>
+      <button className="icon-button" title="复制原对话地址" aria-label="复制原对话地址" onClick={() => void copy(link.url)}><Copy size={13} /></button>
+    </span>;
+    return <div className="thread-links">
+      {safe.slice(0, limit).map(renderLink)}
+      {safe.length > limit && <details>
+        <summary>另 {safe.length - limit} 条原对话</summary>
+        {safe.slice(limit).map(renderLink)}
+      </details>}
+    </div>;
   }
   function sources(items: Source[], limit = 6) {
     if (!items.length) return <div className="empty-state"><FileText size={24} /><p>这里还没有可用资料。</p><button className="text-button" onClick={() => setUploadOpen(true)}>添加一份资料 <Plus size={15} /></button></div>;
@@ -604,7 +618,7 @@ export default function Workspace() {
         {item.title !== sourceTitle && <p className="source-section">{item.title}</p>}
         <p className="source-excerpt">{sourcePreview(item)}</p>
         <div className="source-bottom">
-          {threadLinks(item.thread_links)}
+          {threadLinks(item.thread_links, 1)}
           <button className={`select-button ${chosen ? "selected" : ""}`} onClick={() => select(item)} aria-pressed={chosen}>
             {chosen ? <Check size={15} /> : <Plus size={15} />}{chosen ? "已选" : "选择资料"}
           </button>
@@ -681,7 +695,7 @@ export default function Workspace() {
 
   return <div className={`workspace-shell${navHidden ? " nav-hidden" : ""}`} data-view={route.kind}><a className="skip-link" href="#main" onClick={event => { event.preventDefault(); document.getElementById("main")?.focus(); }}>跳到正文</a>
     <aside id="workspace-nav" onClick={event => { if ((event.target as HTMLElement).closest("a")) setMenuOpen(false); }} className={`sidebar ${menuOpen ? "open" : ""}`} aria-label="主导航">
-      <a className="brand" href="#home"><span className="brand-mark"><BookOpen size={22} strokeWidth={1.6} /></span><span><strong>知识工作台</strong><small>OBSIDIAN</small></span></a>
+      <a className="brand" href="#home"><span className="brand-mark"><BookOpen size={22} strokeWidth={1.6} /></span><span><strong>个人知识工作台</strong><small>Obsidian</small></span></a>
       <nav>{([{ kind: "home", label: "知识总览", Icon: Home }, { kind: "projects", label: "知识目录", Icon: FolderOpen }, { kind: "updates", label: "更新记录", Icon: History }, { kind: "migration", label: "备份与迁移", Icon: Archive }]).filter(item => !health?.setup_required || item.kind === "migration").map(({ kind, label, Icon }) => <a key={kind} href={`#${kind}`} className={(route.kind === kind || (kind === "projects" && route.kind === "project") || (kind === "updates" && route.kind === "job")) ? "active" : ""}><Icon size={19} /><span>{label}</span>{kind === "updates" && jobs.some(job => job.kind !== "update_preview" && !TERMINAL.has(job.status)) && <span className="nav-count">{jobs.filter(job => job.kind !== "update_preview" && !TERMINAL.has(job.status)).length}</span>}</a>)}</nav>
       {recentReads.length > 0 && <section className="reading-history">
         <h2>最近阅读</h2>
@@ -693,13 +707,15 @@ export default function Workspace() {
     {menuOpen && <button className="sidebar-scrim" aria-label="关闭导航" onClick={() => setMenuOpen(false)} />}
     <div className="main-shell">
       <header className="topbar">
-        <button className="icon-button sidebar-toggle" aria-label={navHidden ? "显示侧栏" : "收起侧栏"}
-          aria-expanded={!navHidden} aria-controls="workspace-nav" onClick={() => setNavHidden(value => !value)}><PanelLeft size={19} /></button>
-        <button className="icon-button mobile-menu" aria-label="展开导航" aria-expanded={menuOpen}
-          aria-controls="workspace-nav" onClick={() => setMenuOpen(value => !value)}><Menu size={22} /></button>
-        <span className="toolbar-title">{viewTitle}</span>
+        <div className="breadcrumb">
+          <button className="icon-button sidebar-toggle" aria-label={navHidden ? "显示侧栏" : "收起侧栏"}
+            aria-expanded={!navHidden} aria-controls="workspace-nav" onClick={() => setNavHidden(value => !value)}><PanelLeft size={18} /></button>
+          <button className="icon-button mobile-menu" aria-label="展开导航" aria-expanded={menuOpen}
+            aria-controls="workspace-nav" onClick={() => setMenuOpen(value => !value)}><Menu size={22} /></button>
+          <a href="#home">知识工作台</a><span aria-hidden="true">/</span><span>{viewTitle}</span>
+        </div>
         {!health?.setup_required && <>
-          {searchBox}
+          {!largeSearch && searchBox}
           <div className="topbar-actions">
             <button className={`basket-toggle ${selected.length ? "has-items" : ""}`} aria-label={`已选资料 ${selected.length}`} onClick={() => setBasketOpen(true)}>
               <Layers3 size={18} /><span>已选资料</span><b>{selected.length}</b>
@@ -709,6 +725,25 @@ export default function Workspace() {
         </>}
       </header>
       <main className="main-content" id="main" tabIndex={-1}>
+        {largeSearch && !health?.setup_required && <section className="home-intro">
+          {overviewHome && <div className="intro-heading">
+            <h1>查找已有资料</h1>
+            {!loading && index.entries.length > 0 && <button type="button" className="text-link recent-jump"
+              onClick={() => {
+                const heading = document.getElementById("recent-notes");
+                heading?.focus({ preventScroll: true });
+                heading?.scrollIntoView({ block: "start" });
+              }}>
+              最近笔记<ArrowDown size={14} />
+            </button>}
+          </div>}
+          {searchBox}
+          {overviewHome && <div className="search-hints">
+            {commonTopics.length > 0 && <span>常见主题</span>}
+            {commonTopics.map(name => <a key={name} href={"#search=" + encodeURIComponent(name)}>{name}<ArrowRight size={12} /></a>)}
+            <kbd>Ctrl K</kbd>
+          </div>}
+        </section>}
         {error && <RecoveryNotice error={error} context="读取知识库" onRetry={() => window.location.reload()} retryLabel="重新检查页面" onAdd={() => { setUploadMode("text"); setUploadOpen(true); }} />}
         {jobsCache?.stale && <RecoveryNotice error={jobsCache.error_detail || {code:"cloud_cache_stale"}} context="读取更新记录" onRetry={() => { void refreshJobs().catch(cause => setError(userIssue(cause,{context:"读取更新记录"}))); }} retryLabel="刷新任务记录" compact />}
         {loading && route.kind !== "migration" ? <div className="page-loading"><Loader2 className="spin" size={25} /><p>正在读取你的知识库…</p></div> : <>
@@ -718,26 +753,24 @@ export default function Workspace() {
             {!online && health && !health.setup_required && <RecoveryNotice error={{code:"local_offline"}} compact />}
             <div className="knowledge-overview">
               <section className={`summary-box ${updateNeedsAttention && !runningUpdate ? "needs-attention" : ""}`}>
-                <div>
-                  {lastRun ? <a href={"#job=" + encodeURIComponent(lastRun.id)}>
-                    <span>{runningUpdate ? updateStatus : `上次总结 · ${when(lastRun.updated_at || lastRun.created_at)}`}</span>
-                    <strong>{runningUpdate ? <><Loader2 size={16} className="spin" />查看进度</> : <>
-                      {lastResult?.notes.length ? <span className="saved-count">已保存 {lastResult.notes.length} 篇</span> : null}
-                      {updateNeedsAttention ? <span>{updateAction}</span> : !lastResult?.notes.length ? "查看结果" : ""}
-                    </>}<ChevronRight size={15} /></strong>
-                    {!runningUpdate && pendingNames && <span className="pending-names">{pendingNames}</span>}
-                  </a> : <span>{error ? "更新记录未加载" : "选取新增对话或文件"}</span>}
-                </div>
+                {lastRun ? <a href={"#job=" + encodeURIComponent(lastRun.id)}>
+                  {runningUpdate ? <><Loader2 size={16} className="spin" />{updateStatus} · 查看进度</> : <>
+                    <span>上次总结 · {when(lastRun.updated_at || lastRun.created_at)}</span>
+                    {lastResult?.notes.length ? <strong>已保存 {lastResult.notes.length} 篇</strong> : null}
+                    <span className="summary-link">{updateNeedsAttention ? updateAction : "查看记录"}<ChevronRight size={15} /></span>
+                  </>}
+                  {!runningUpdate && pendingNames && <span className="pending-names">{pendingNames}</span>}
+                </a> : <span>{error ? "更新记录未加载" : "选取新增对话或文件"}</span>}
                 {!runningUpdate && <button className="secondary-button" disabled={submitting} onClick={() => void update()}>
-                  <Sparkles size={17} />自动总结
+                  <RefreshCw size={16} />自动总结
                 </button>}
               </section>
               {hasTopics && index.entries.length ? <>
+                <ProjectOverview index={index} />
                 <RecentNotes index={index} category={recentCategory} day={recentDay} limit={recentLimit}
                   onCategory={value => { setRecentCategory(value); setRecentLimit(10); }}
                   onDay={value => { setRecentDay(value); setRecentCategory("全部"); setRecentLimit(10); }}
                   onMore={() => setRecentLimit(limit => limit + 10)} />
-                <ProjectOverview index={index} />
               </> : <section className="recent-feed">
                 {!hasTopics && allProjects.length ? projectCards(allProjects.slice(0, 4)) :
                   overview.recent.length ? overview.recent.map(item =>
@@ -791,11 +824,49 @@ export default function Workspace() {
             </div>
             {sources(showPassages ? project.items || [] : projectView.rows, 8)}
           </>}
-          {route.kind === "note" && note && <><button className="back-link" onClick={() => window.history.length > 1 ? window.history.back() : go("home")}><ArrowLeft size={16} />返回</button><div className="reading-sheet"><div className="reader-heading"><span className="eyebrow">{note.archived ? "历史依据" : note.focus?.project || "知识笔记"}</span><h1>{note.title}</h1>{note.focus && note.focus.title !== note.title && <p className="reader-section">{note.focus.title}</p>}<details className="reader-details"><summary>来源与更新时间</summary><p className="reader-location">{note.relative || note.path || "知识笔记"}<br />{when(note.modified_at)}</p></details><div className="button-row"><button className="primary-button" onClick={() => select(note.focus || note)}>{selected.some(item => item.id === (note.focus?.id || note.id)) ? <Check size={16} /> : <Plus size={16} />}{selected.some(item => item.id === (note.focus?.id || note.id)) ? "已选中" : note.focus ? "选中这段" : "选中整篇"}</button>{note.focus && <button className="secondary-button" onClick={() => select(note)}>{selected.some(item => item.id === note.id) ? "已选整篇" : "加入整篇笔记"}</button>}</div>{threadLinks(note.focus?.thread_links || note.thread_links)}</div>{note.focus ? <><article className="reader-body"><div className="reader-source-label">原文证据 · 第 {note.focus.line_start}–{note.focus.line_end} 行</div><Markdown text={note.focus.text || ""} onCopy={copy} onWikiLink={openWikiLink} /></article><details className="full-note"><summary>展开完整笔记 · {note.title}</summary><Markdown text={withoutRepeatedTitle(note.markdown, note.title)} onCopy={copy} onWikiLink={openWikiLink} /></details></> : <article className="reader-body"><Markdown text={withoutRepeatedTitle(note.markdown, note.title)} onCopy={copy} onWikiLink={openWikiLink} /></article>}</div></>}
+          {route.kind === "note" && note && <>
+            <button className="back-link" onClick={() => window.history.length > 1 ? window.history.back() : go("home")}><ArrowLeft size={16} />返回</button>
+            <div className="reading-sheet">
+              <div className="reader-heading">
+                <span className="eyebrow">{note.archived ? "历史依据" : note.focus?.project || "知识笔记"}</span>
+                <h1>{note.title}</h1>
+                {note.focus && note.focus.title !== note.title && <p className="reader-section">{note.focus.title}</p>}
+                <div className="reader-tools">
+                  <div className="button-row">
+                    <button className="primary-button" onClick={() => select(note.focus || note)}>
+                      {selected.some(item => item.id === (note.focus?.id || note.id))
+                        ? <><Check size={16} />已选中</>
+                        : <><Plus size={16} />{note.focus ? "选中这段" : "选中整篇"}</>}
+                    </button>
+                    {note.focus && <button className="secondary-button" onClick={() => select(note)}>
+                      {selected.some(item => item.id === note.id) ? "已选整篇" : "加入整篇笔记"}
+                    </button>}
+                  </div>
+                  <details className="reader-details">
+                    <summary>来源与更新时间</summary>
+                    <p className="reader-location">{note.relative || note.path || "知识笔记"}<br />{when(note.modified_at)}</p>
+                  </details>
+                </div>
+                {threadLinks(note.focus?.thread_links || note.thread_links, 1)}
+              </div>
+              {note.focus ? <>
+                <article className="reader-body">
+                  <div className="reader-source-label">原文证据 · 第 {note.focus.line_start}–{note.focus.line_end} 行</div>
+                  <Markdown text={note.focus.text || ""} onCopy={copy} onWikiLink={openWikiLink} />
+                </article>
+                <details className="full-note">
+                  <summary>展开完整笔记 · {note.title}</summary>
+                  <Markdown text={withoutRepeatedTitle(note.markdown, note.title)} onCopy={copy} onWikiLink={openWikiLink} />
+                </details>
+              </> : <article className="reader-body">
+                <Markdown text={withoutRepeatedTitle(note.markdown, note.title)} onCopy={copy} onWikiLink={openWikiLink} />
+              </article>}
+            </div>
+          </>}
           {route.kind === "updates" && <>
             <div className="page-heading heading-with-action">
               <h1>更新记录</h1>
-              <button className="primary-button" onClick={() => void update()} disabled={submitting}><Sparkles size={17} />{runningUpdate ? "查看进度" : "自动总结"}</button>
+              <button className="primary-button" onClick={() => void update()} disabled={submitting}><RefreshCw size={16} />{runningUpdate ? "查看进度" : "自动总结"}</button>
             </div>
             {!online && <RecoveryNotice error={{code:"local_offline"}} compact />}
             <div className="category-tabs history-filter" role="group" aria-label="按任务状态筛选">
@@ -804,13 +875,21 @@ export default function Workspace() {
                 {item}<span>{item === "全部" ? historyRows.length : historyRows.filter(row => row.state === item).length} 次</span>
               </button>)}
             </div>
-            {filteredHistory.length ? <div className="jobs-list">{filteredHistory.map(({job, label, state, detail, title, date}) =>
-              <button key={job.id} className="job-row" data-state={state} onClick={() => go("job", job.id)}>
-                <span className={`job-icon ${job.status}`}>{!TERMINAL.has(job.status) ? <Loader2 size={19} className="spin" />
-                  : state === "已完成" ? <CheckCircle2 size={19} /> : state === "待处理" ? <Clock3 size={19} /> : <History size={19} />}</span>
-                <span className="job-row-main"><strong>{title}</strong><span>{detail}</span></span>
-                <span className="job-row-status"><span>{label.replace(" 项待补", " 项来源待补")}</span><time title="最近更新">{job.kind === "update" && date.includes(" ") ? date.split(" ")[1] : date}</time></span><ChevronRight size={17} />
-              </button>
+            {filteredHistory.length ? <div className="jobs-list">{filteredHistory.map(({job, attempts, label, state, detail, title, date}) =>
+              <div className="job-entry" key={job.id}>
+                <button className="job-row" data-state={state} onClick={() => go("job", job.id)}>
+                  <span className={`job-icon ${job.status}`}>{!TERMINAL.has(job.status) ? <Loader2 size={19} className="spin" />
+                    : state === "已完成" ? <CheckCircle2 size={19} /> : state === "待处理" ? <Clock3 size={19} /> : <History size={19} />}</span>
+                  <span className="job-row-main"><strong>{title}</strong>{detail && <span>{detail}</span>}</span>
+                  <span className="job-row-status"><span>{label.replace(" 项待补", " 项来源待补")}</span><time title="最近更新">{date}</time></span><ChevronRight size={17} />
+                </button>
+                {attempts.length > 0 && <details className="previous-attempts">
+                  <summary>查看此前 {attempts.length} 次记录</summary>
+                  {attempts.map(attempt => <a key={attempt.id} href={"#job=" + encodeURIComponent(attempt.id)}>
+                    {when(attempt.updated_at || attempt.created_at)} · {STATUS[attempt.status]} <ChevronRight size={14} />
+                  </a>)}
+                </details>}
+              </div>
             )}</div> : <div className="empty-state"><History size={25} /><p>{historyFilter === "全部" ? "暂无更新记录" : `暂无“${historyFilter}”任务`}</p>
               {historyFilter !== "全部" && <button className="text-link" onClick={() => setHistoryFilter("全部")}>查看全部记录</button>}</div>}
           </>}

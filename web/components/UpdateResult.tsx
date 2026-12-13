@@ -40,8 +40,10 @@ export default function UpdateResult({ job, jobs, notes, historical = [], unavai
       {problems.length > 3 && <details><summary>查看其余 {problems.length - 3} 项</summary>{problems.slice(3)}</details>}
     </section>}
     {view.canRetry && <><div className="result-actions"><button className="primary-button" onClick={() => onRetry(job)}><RefreshCw size={16} />{view.retryLabel}</button></div><p className="muted">{view.retryHint}</p></>}
-    {view.notes.length > 0 && <section className="written-notes"><h3>已完成</h3>{noteLinks(view.notes.slice(0, 5))}
-      {view.notes.length > 5 && <details><summary>查看全部 {view.notes.length} 篇成果</summary>{noteLinks(view.notes.slice(5))}</details>}
+    {view.notes.length > 0 && <section className="written-notes"><h3>已完成 · {view.noteCount || view.notes.length} 篇笔记</h3>
+      {view.notes.length < view.noteCount && <p className="muted">当前对应 {view.notes.length} 篇可读笔记。</p>}
+      {noteLinks(view.notes.slice(0, 5))}
+      {view.notes.length > 5 && <details><summary>查看其余 {view.notes.length - 5} 篇</summary>{noteLinks(view.notes.slice(5))}</details>}
     </section>}
     {view.registrationCount > 0 && <details className="scope-details"><summary>已跳过总结 · {view.registrationCount} 项</summary><p className="muted">已按规则登记，不生成知识笔记。</p><ul>{view.registrations.map(group => <li key={group.label}>{group.label} · {group.count} 项</li>)}</ul></details>}
     {view.coverage.length > 0 && <details className="scope-details"><summary>覆盖范围</summary><ul>{view.coverage.map(item => <li key={item}>{item}</li>)}</ul></details>}

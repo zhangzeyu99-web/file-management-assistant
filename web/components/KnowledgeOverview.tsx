@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, CalendarDays, ChevronDown, ChevronRight, Folder, FolderOpen, Search } from "lucide-react";
+import { ArrowLeft, ArrowRight, CalendarDays, ChevronDown, ChevronRight, FolderOpen, Search } from "lucide-react";
 import { categories, filterTopics, type buildOverview, type CategoryFilter, type Topic } from "@/lib/overview";
 
 type Index = ReturnType<typeof buildOverview>;
@@ -7,13 +7,11 @@ type Project = { title: string; name?: string; id: string };
 type FilterProps = { category: CategoryFilter; onCategory: (category: CategoryFilter) => void };
 const groupHref = (name: string) => "#projects=" + encodeURIComponent(name);
 const noteHref = (item: Topic) => "#note=" + encodeURIComponent(item.note_id || item.id);
-const palette = ["#087D67", "#4573D6", "#8A55C7", "#BB622C", "#B54975", "#1E849C"];
+const palette = ["#60844a", "#477690", "#815899", "#ae732b", "#a45157", "#368477"];
 
 export function TopicDot({ group }: { group: string }) {
   const index = Array.from(group).reduce((n, char) => (n + char.codePointAt(0)!) % palette.length, 0);
-  return <span aria-hidden="true" className="project-dot" style={{ color: palette[index] }}>
-    <Folder size={17} fill="currentColor" strokeWidth={1.5}/>
-  </span>;
+  return <span aria-hidden="true" className="project-dot" style={{ backgroundColor: palette[index] }} />;
 }
 
 function recentProjects(index: Index) {
@@ -50,22 +48,12 @@ function NoteRows({ entries, scoped = false }: { entries: Entry[]; scoped?: bool
 export function RecentNotes({ index, day, onDay, limit, onMore, ...filters }: FilterProps & {
   index: Index; day: string; onDay: (day: string) => void; limit: number; onMore: () => void;
 }) {
-  const projects = recentProjects(index);
   const selected = index.days.has(day) ? day : "";
   const dated = selected ? index.entries.filter(item => item.day === selected) : index.entries;
   const entries = filterTopics(dated, filters.category);
   return <section className="recent-feed">
     <div className="overview-heading">
-      <h1>最近笔记</h1>
-      {projects.length > 0 && <label className="project-picker">
-        <select aria-label="按项目查看" value="" onChange={event => {
-          if (event.target.value) window.location.hash = groupHref(event.target.value);
-        }}>
-          <option value="" disabled>按项目看</option>
-          {projects.map(([group]) => <option key={group} value={group}>{group}</option>)}
-        </select>
-        <ChevronDown size={14} />
-      </label>}
+      <h2 id="recent-notes" tabIndex={-1}>最近笔记</h2>
       <label className="day-picker">
         <CalendarDays size={16} />
         <select aria-label="笔记更新日期" value={selected} onChange={e => onDay(e.target.value)}>
@@ -88,13 +76,36 @@ export function ProjectOverview({ index }: { index: Index }) {
   const groups = recentProjects(index);
   if (!groups.length) return null;
   return <section className="project-overview">
-    <div className="overview-heading"><h2>近期项目</h2><a className="text-link" href="#projects">全部主题<ChevronRight size={15} /></a></div>
-    <ul>{groups.slice(0, 6).map(([group, items]) =>
-      <li key={group}><a href={groupHref(group)}>
-        <strong><TopicDot group={group} />{group}<span>{items.length} 篇</span></strong>
-        <span>{items[0].title}</span>
-      </a></li>
-    )}</ul>
+    <div className="section-heading">
+      <h2>最近更新的项目</h2>
+      <div className="project-links">
+        {groups.length > 4 && <label className="project-picker">
+          <select aria-label="按项目查看" value="" onChange={event => {
+            if (event.target.value) window.location.hash = groupHref(event.target.value);
+          }}>
+            <option value="" disabled>全部项目</option>
+            {groups.map(([group]) => <option key={group} value={group}>{group}</option>)}
+          </select>
+          <ChevronDown size={14} />
+        </label>}
+        <a className="text-link" href="#projects">知识目录<ArrowRight size={15} /></a>
+      </div>
+    </div>
+    <div className="project-grid">
+      {groups.slice(0, 4).map(([group, items]) => {
+        const latest = items[0];
+        return <a className="project-card" href={groupHref(group)} key={group}>
+          <div className="project-card-heading">
+            <TopicDot group={group} /><h3>{group}</h3><ArrowRight size={17} />
+          </div>
+          <p>{latest.excerpt || latest.title}</p>
+          <div className="project-card-footer">
+            <span>{items.length} 篇笔记</span>
+            {latest.day && <time dateTime={latest.day}>更新于 {latest.day.replaceAll("-", ".")}</time>}
+          </div>
+        </a>;
+      })}
+    </div>
   </section>;
 }
 
