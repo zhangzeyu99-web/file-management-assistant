@@ -1,8 +1,8 @@
 # 验证与发布
 
-本页适用于 v0.6.0。回归测试使用合成来源或隔离目录。个人笔记、原始对话、截图、运行回执和迁移包不提交公开仓库。
+本页适用于 v0.6.1。回归测试使用合成来源或隔离目录。个人笔记、原始对话、截图、运行回执和迁移包不提交公开仓库。
 
-## v0.6.0 验收重点
+## v0.6.1 验收重点
 
 | 入口 | 通过条件 |
 |---|---|
@@ -61,7 +61,7 @@ CI 在 Windows 上覆盖 Python 3.11、3.14 和 Node.js 22。每个矩阵执行�
 先审阅并暂存准备发布的源码。打包从 Git 跟踪的当前工作树取文件，不包含仓库历史、依赖目录或个人资料：
 
 ```powershell
-py -3 -X utf8 scripts/package_release.py --output output/releases/v0.6.0/Obsidian-Workspace-Windows.zip
+py -3 -X utf8 scripts/package_release.py --output output/releases/v0.6.1/Obsidian-Workspace-Windows.zip
 ```
 
 打包前新增文件需先纳入 Git；开发试包也可用重复 `--include <公开源码相对路径>`。已有输出拒绝覆盖。解压到空目录，核对 VERSION、规则、脚本和启动入口；在隔离配置／空库运行初始化与启动预检。启动器负责安装用户机依赖，发行包不捆绑作者的知识库或凭据。

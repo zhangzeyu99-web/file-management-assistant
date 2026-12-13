@@ -16,7 +16,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN" data-workspace-version="0.6.0">
+    <html lang="zh-CN" data-workspace-version="0.6.1">
       <body className="antialiased">{children}</body>
     </html>
   );

@@ -101,6 +101,35 @@ class RuntimeNativeTests(unittest.TestCase):
                 self.assertEqual([r["id"] for r in result["turns"]], ["good"])
                 self.assertEqual([r["id"] for r in result["pending"]], ["partial"])
 
+    def test_item_limits_shrink_on_same_cursor_and_restart_for_each_sibling(self):
+        rows = [{**turn(key, 150, 190), "nextItemCursor": key} for key in ("a", "b", "c")]
+
+        def part(key, item, cursor=None):
+            return {"threadId": "thread", "turnId": key, "items": [{"id": item}], "nextItemCursor": cursor}
+
+        def failed():
+            return BridgeError("native_read_failed", "分段读取失败")
+
+        native = self.paged_native(
+            page(rows),
+            failed(), part("a", "middle", "a2"), BridgeError("native_oversized", "过长"),
+            part("a", "first"),
+            failed(), failed(), failed(),
+            part("c", "other"),
+        )
+        result = self.runtime._read_new_turns(native, self.meta, self.state)
+        self.assertFalse(result["complete"])
+        self.assertEqual([t["id"] for t in result["turns"]], ["a", "c"])
+        self.assertEqual([t["id"] for t in result["pending"]], ["b"])
+        self.assertEqual([i.get("id") for i in result["turns"][0]["items"]], ["first", "middle", None])
+        self.assertEqual([i.get("id") for i in result["turns"][1]["items"]], ["other", None])
+        args = [call.args[1]["arguments"] for call in native.rpc.request.call_args_list[1:]]
+        self.assertEqual([(a["itemCursor"], a["itemLimit"]) for a in args],
+                         [("a", 100), ("a", 4), ("a2", 4), ("a2", 1),
+                          ("b", 100), ("b", 4), ("b", 1), ("c", 100)])
+        self.assertTrue(all(a["threadId"] == "thread" and a["hostId"] == "host"
+                            and a["maxOutputCharsPerItem"] == 20000 and not a["includeOutputs"] for a in args))
+
     def test_command_preview_cutoff_does_not_discard_complete_conversation(self):
         tail = {**turn("answered", 210, 240), "nextItemCursor": "older"}
         command = {"type": "commandExecution", "commandTruncated": True, "command": "PRIVATE [truncated]"}
@@ -195,13 +224,28 @@ class RuntimeNativeTests(unittest.TestCase):
     def test_failed_single_turn_retry_retains_partial_without_loop_or_reset(self):
         native = self.paged_native(page([turn("good", 130, 155)], "next"),
                                    BridgeError("native_oversized", "过长"),
+                                   BridgeError("native_oversized", "单轮过长"),
                                    BridgeError("native_oversized", "仍过长"))
         result = self.runtime._read_new_turns(native, self.meta, self.state)
-        self.assertEqual(native.rpc.request.call_count, 3)
+        self.assertEqual(native.rpc.request.call_count, 4)
         self.assertFalse(result["complete"])
         self.assertEqual(result["error_codes"], ["native_oversized"])
         self.assertEqual(result["cursor"], "next")
         self.assertEqual([t["id"] for t in result["turns"]], ["good"])
+
+    def test_single_item_fallback_uses_same_cursor_and_only_acknowledges_reassembled_turns(self):
+        native = self.paged_native(page([turn("good", 230, 255)], "next"),
+            BridgeError("native_read_failed", "多轮读取失败"), BridgeError("native_read_failed", "单轮读取失败"),
+            page([{**turn("large", 150, 200), "nextItemCursor": "head"}]),
+            {"threadId": "thread", "turnId": "large", "items": [{"id": "first"}], "nextItemCursor": None})
+        result = self.runtime._read_new_turns(native, self.meta, self.state)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["turns"][1]["items"][0]["id"], "first")
+        args = [call.args[1]["arguments"] for call in native.rpc.request.call_args_list]
+        self.assertEqual([(a["cursor"], a["turnLimit"], a.get("itemLimit")) for a in args[1:4]],
+                         [("next", 5, None), ("next", 1, None), ("next", 1, 1)])
+        self.assertEqual(args[-1]["itemCursor"], "head")
+        self.assertTrue(all(a["maxOutputCharsPerItem"] == 20000 and not a["includeOutputs"] for a in args))
 
     def test_missing_cursor_with_more_pages_never_marks_complete(self):
         native = Mock()

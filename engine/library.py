@@ -40,7 +40,14 @@ CONTENT_SIGNAL = re.compile(
     r"决定|完成|交付|口径|步骤|规则|边界|指标|名单|分组|采用|保留|"
     r"不能|不得|先.{0,24}再|没有除以|未完成|待处理|下一步|需补|阻塞|原因"
 )
-SOURCE_PLACEHOLDER = re.compile(r"仅收录来源|仅登记来源|仅收录元数据|未读取或总结正文|未读取正文")
+# Match a receipt's status line, not a table cell or a guide naming that status.
+# Keep this in sync with web/lib/search.ts for snapshots written by older clients.
+SOURCE_PLACEHOLDER = re.compile(
+    r"^[ \t]*(?:[-*+>][ \t]+)?(?:\*\*)?(?:(?:状态|收录状态)[：:][ \t]*)?"
+    r"(?:本条|本页|本文|本次|本文件|该文件|本笔记|已检查材料[，,])?"
+    r"(?:仅(?:收录|登记|记录)(?:来源|元数据|飞书入口)|未读取(?:或总结)?正文)"
+    r"(?=(?:\*\*)?[ \t]*(?:[，,。；;：:！!]|[\r\n]|$))", re.M,
+)
 PROJECT_GUIDE_NOTE = re.compile(
     r"(?:^|\s)(?:user[_ -]?guide|readme)(?:$|[\s._-])|"
     r"使用说明|使用指南|用户指南|操作指南|入门指南", re.I,
@@ -833,11 +840,16 @@ class Library:
             ranked = []
             passages = [p for p in self._passages.values() if p["searchable"] and not p["archived"]]
             plan = _query_plan(query, passages) if query else None
+            recent = bool(plan and plan["recent"])
+            # A receipt's separate reason or link must not reintroduce it.
+            receipts = {note["id"] for note in self._notes.values()
+                        if note["searchable"] and SOURCE_PLACEHOLDER.search(note["markdown"])} if recent else set()
             for passage in passages:
+                if passage["note_id"] in receipts:
+                    continue
                 score = self._score(passage, query, plan) if query else 0
                 if score:
                     ranked.append({**passage, "score": round(score, 2)})
-            recent = bool(plan and plan["recent"])
 
             def order(item: dict[str, Any]) -> tuple:
                 date = (item["source_date"] or item["modified_at"]).replace("/", "-")

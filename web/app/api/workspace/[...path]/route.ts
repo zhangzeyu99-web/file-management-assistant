@@ -101,7 +101,7 @@ async function handler(req:Request) {
     if(migrationResponse)return migrationResponse;
     if(path==="health") {
       const heartbeat=await state("heartbeat");
-      return json({mode:"cloud",online:!!heartbeat && Date.now()-heartbeat.at<90000,heartbeat,synced_at:(await state("snapshot"))?.at||null});
+      return json({mode:"cloud",snapshot_encoding:"gzip",online:!!heartbeat && Date.now()-heartbeat.at<90000,heartbeat,synced_at:(await state("snapshot"))?.at||null});
     }
     if(path==="overview") {
       const s=await snapshot();
@@ -203,7 +203,11 @@ async function handler(req:Request) {
       return json({ok:true});
     }
     if(path==="agent/snapshot"&&req.method==="POST") {
-      const data=await req.json() as Snapshot & {generated_at: string};
+      const compressed = req.headers.get("content-type") === "application/gzip";
+      const source = compressed && req.body
+        ? new Response(req.body.pipeThrough(new DecompressionStream("gzip")))
+        : req;
+      const data = await source.json() as Snapshot & {generated_at: string};
       if(!Array.isArray(data.notes)||!Array.isArray(data.sources)||!data.overview)return json({error:"知识快照格式无效"},400);
       const sourceAt=Date.parse(data.generated_at);
       if(!Number.isFinite(sourceAt))return json({error:"知识副本时间无效"},400);

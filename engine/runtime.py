@@ -962,20 +962,27 @@ class Runtime:
 
         boundary = stamp(previous.get("through") if previous else metadata.get("after"))
         turn_limit = 5
+        item_options = {}
         while True:
             try:
                 response = native.read_thread(tid, cursor=cursor, host_id=metadata.get("hostId"),
-                                              include_outputs=False, turn_limit=turn_limit, max_output_chars_per_item=20000)
+                                              include_outputs=False, turn_limit=turn_limit,
+                                              max_output_chars_per_item=20000, **item_options)
             except Cancelled:
                 raise
             except Exception as error:
                 code = getattr(error, "code", "native_read")
-                # Some large desktop histories reject a multi-turn page but
-                # accept the same cursor at limit 1. Downgrade once per thread.
-                if turn_limit > 1 and code in {"native_read_failed", "native_oversized"}:
-                    turn_limit = 1
-                    self.progress(progress_label or "正在逐轮续读较长对话")
-                    continue
+                # Retry the same cursor at most twice: one turn, then one
+                # item per turn. A returned tail still needs every item page.
+                if code in {"native_read_failed", "native_oversized"}:
+                    if turn_limit > 1:
+                        turn_limit = 1
+                        self.progress(progress_label or "正在逐轮续读较长对话")
+                        continue
+                    if not item_options and getattr(native, "supports_item_cursor", False) is True:
+                        item_options["item_limit"] = 1
+                        self.progress(progress_label or "正在分段续读较长对话")
+                        continue
                 errors.append("原生轮次分页读取失败：" + str(error))
                 error_codes.append(code)
                 pending_page("read_limit" if code == "native_oversized" else "pagination_incomplete",

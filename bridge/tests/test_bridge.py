@@ -122,6 +122,32 @@ class NativeContractTests(unittest.TestCase):
         self.assertEqual(result["reasons"], ["turns[0].items[0].outputTruncated"])
         self.assertTrue(coverage_flags({"items": [{"text": "[output truncated]"}]})["partial"])
 
+    def test_mcp_argument_preview_does_not_block_complete_conversation_text(self):
+        call = {"type": "mcpToolCall", "argumentsPreview": {"text": "private", "truncated": True}}
+        turn = {"items": [call, {"type": "agentMessage", "text": "visible"}]}
+        evidence = turn_evidence(turn)
+        self.assertFalse(evidence["coverage"]["partial"])
+        self.assertEqual([item["text"] for item in evidence["items"]], ["visible"])
+        self.assertEqual(coverage_flags(turn)["reasons"], ["items[0].argumentsPreview.truncated"])
+        self.assertTrue(turn_evidence(turn, include_tool_results=True)["coverage"]["partial"])
+
+    def test_mcp_preview_exception_keeps_other_coverage_failures(self):
+        preview = {"truncated": True}
+        call = {"type": "mcpToolCall", "argumentsPreview": preview}
+        for issue in (
+            {"items": [call, {"type": "agentMessage", "text": {"truncated": True}}]},
+            {"items": [call, {"type": "userMessage", "text": "[truncated]"}]},
+            {"items": [{**call, "result": {"truncated": True}}]},
+            {"items": [{**call, "outputTruncated": True}]},
+            {"items": [{**call, "argumentsPreview": {**preview, "error": "failed"}}]},
+            {"items": [{**call, "argumentsPreview": "[truncated]"}]},
+            {"items": [{**call, "argumentsPreview": {"truncated": "unknown"}}]},
+            {"items": [{"type": "agentMessage", "argumentsPreview": preview}]},
+            {"items": [call], "nextItemCursor": "more"},
+        ):
+            with self.subTest(issue=issue):
+                self.assertTrue(coverage_flags(issue, ignore_command_previews=True)["partial"])
+
     def test_wrapped_native_text_is_preserved_without_internal_fields(self):
         result = turn_evidence({"items": [
             {"type": "agentMessage", "text": {"text": "已完成", "truncated": True}},

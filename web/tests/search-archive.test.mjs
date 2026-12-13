@@ -32,6 +32,27 @@ test("older snapshots without archive flags remain searchable", () => {
   assert.deepEqual(result.items.map(item => item.id), ["old-format"]);
 });
 
+test("rules and result descriptions stay readable while actual registration receipts stay out of recent notes", () => {
+  const notes=[], sources=[];
+  for (const [title,body] of [
+    ["归档规则","| 分类 | 范围 |\n|---|---|\n| 仅登记来源 | 空文件、安装包 |"],
+    ["归档结果","结果页分别展示已完成主题、仅登记来源、待补对象。"],
+    ["文件登记","仅收录来源，尚未提取此格式正文。"],
+    ["来源检查","仅记录来源，未读取或总结正文。\n\n- 原因：空文件"],
+    ["来源登记","仅登记来源，未生成知识笔记：重复通知。"],
+    ["原文登记","本条仅收录元数据，未读取或总结正文。"],
+  ]) {
+    notes.push({id:title,title,relative:"20 方法/知识库/"+title+".md",markdown:"# "+title+"\n\n"+body});
+    for(const [index,text] of body.split("\n\n").entries()) {
+      sources.push(source(title+index,{note_id:title,note_title:title,section:title,title,project:"知识库",text}));
+    }
+  }
+  const recent=searchSnapshot({notes,sources},"最近更新了什么");
+  assert.equal(recent.total,2);
+  assert.deepEqual(new Set(recent.items.map(item=>item.id)),new Set(["归档规则","归档结果"]));
+  assert.ok(recent.items.every(item=>item.kind==="note"&&item.content_complete));
+});
+
 test("recent questions use project metadata and dates, comparing complete topics instead of their shared lead", () => {
   const notes=[],sources=[];
   function add(id, project, day, title, text, maintenance=false) {

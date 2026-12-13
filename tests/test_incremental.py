@@ -121,6 +121,33 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(flow.select_turns(self.state, "old", turns)["turns"], [])
         self.assertEqual(self.state["threads"]["old"]["turns"]["done"], ["completed", seconds])
 
+    def test_legacy_completion_before_full_thread_checkpoint_is_not_a_new_gap(self):
+        self.state["threads"]["history"] = {
+            "coverage": "all_available_turns_read", "through": 90, "turns": {"known": ["completed", 80]}}
+        before = copy.deepcopy(self.state)
+        legacy = {"id": "covered", "status": "completed", "startedAt": None, "completedAt": 80}
+        turns = [legacy, {**legacy, "id": "known"}, {**legacy, "id": "edge", "completedAt": 90,
+                                                    "nextItemCursor": "older-items"},
+                 {"id": "new", "status": "completed", "startedAt": 85, "completedAt": 95}]
+        self.assertEqual(flow.select_turns(self.state, "history", turns, until=100),
+                         {"turns": [turns[-1]], "pending": []})
+        self.assertEqual(before, self.state)
+        self.assertFalse(flow._valid_completed(legacy))
+
+    def test_missing_start_stays_pending_without_unambiguous_prior_coverage(self):
+        legacy = {"id": "legacy", "status": "completed", "startedAt": None, "completedAt": 80}
+        self.state["threads"]["history"] = {
+            "coverage": "all_available_turns_read", "through": 90, "turns": {"conflict": ["completed", 70]}}
+        for changes in ({"completedAt": 91}, {"completedAt": None}, {"completedAt": "invalid"},
+                        {"status": "inProgress"}, {"id": ""}, {"id": "conflict"}, {"startedAt": 0},
+                        {"items": [{"type": "userMessage", "textTruncated": True}]}):
+            with self.subTest(changes=changes):
+                turn = {**legacy, **changes}
+                self.assertEqual(flow.select_turns(self.state, "history", [turn], after=100),
+                                 {"turns": [], "pending": [turn]})
+        for tid in ("unregistered", "old"):
+            self.assertEqual(flow.select_turns(self.state, tid, [legacy], after=100)["pending"], [legacy])
+
     def test_check_only_receipt_keeps_real_note_and_oversized_unchanged_is_skipped(self):
         self.state["threads"]["old"].update({"note": "original-summary.md", "pending": True,
                                              "coverage": "partial_oversized_turn"})

@@ -1,4 +1,5 @@
 """Web migration jobs use isolated notes, real locks, and fake private transport."""
+import gzip
 import json
 import os
 import tempfile
@@ -22,6 +23,23 @@ class MigrationJobTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.runtime, self.model, _ = fixture(self.root)
         self.addCleanup(self.stop_worker)
+
+    def test_large_snapshot_upload_negotiates_gzip_without_replaying_the_write(self):
+        token = self.root / "token.dpapi"
+        token.write_bytes(b"synthetic")
+        cloud = Cloud("https://fixture.invalid", token)
+        payload = {"notes": ["长笔记" * 125000]}
+        for caps, expected in [({}, "application/json"), ({"snapshot_encoding": "gzip"}, "application/gzip")]:
+            with self.subTest(expected=expected), patch("engine.cloud.protect", return_value=b"fixture"), patch(
+                    "engine.cloud.urllib.request.urlopen") as send:
+                send.return_value.__enter__.return_value.read.side_effect = [json.dumps(caps).encode(), b'{"ok":true}']
+                self.assertTrue(cloud.request("agent/snapshot", payload)["ok"])
+                first, last = [call.args[0] for call in send.call_args_list]
+                self.assertTrue(first.full_url.endswith("/health"))
+                self.assertEqual(first.get_method(), "GET")
+                self.assertEqual(last.get_header("Content-type"), expected)
+                body = gzip.decompress(last.data) if expected == "application/gzip" else last.data
+                self.assertEqual(json.loads(body), payload)
 
     def stop_worker(self):
         self.runtime.stop.set()

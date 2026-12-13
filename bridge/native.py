@@ -253,7 +253,7 @@ class NativeCodexBridge:
     def read_thread(
         self, thread_id: str, *, cursor: str | None = None, turn_limit: int = 5,
         host_id: str | None = None, include_outputs: bool = True,
-        max_output_chars_per_item: int = 20000,
+        max_output_chars_per_item: int = 20000, item_limit: int | None = None,
     ) -> dict[str, Any]:
         if not thread_id or not 1 <= turn_limit <= 10 or not 0 <= max_output_chars_per_item <= 20000:
             raise BridgeError("invalid_input", "线程 ID、页大小或输出长度无效。")
@@ -262,6 +262,10 @@ class NativeCodexBridge:
             "includeOutputs": include_outputs,
             "maxOutputCharsPerItem": max_output_chars_per_item,
         }
+        if item_limit is not None:
+            if not self.supports_item_cursor or type(item_limit) is not int or not 1 <= item_limit <= 100:
+                raise BridgeError("invalid_input", "当前接口不支持指定的轮次分段大小。")
+            args["itemLimit"] = item_limit
         if cursor:
             args["cursor"] = cursor
         if host_id:
@@ -281,13 +285,26 @@ class NativeCodexBridge:
         if host_id:
             args["hostId"] = host_id
         chunks, seen = [turn["items"]], set()
+        smaller_pages = iter((4, 1))
         while cursor is not None:
             if not isinstance(cursor, str) or not cursor or cursor in seen:
                 raise BridgeError("protocol_error", "轮次正文分页游标无效或重复。")
             seen.add(cursor)
-            if on_page:
-                on_page()
-            part = self.call("read_thread", {**args, "itemCursor": cursor})
+            # At most two reductions for this turn. Never advance the cursor
+            # or append items until the response and both identities match.
+            while True:
+                if on_page:
+                    on_page()
+                try:
+                    part = self.call("read_thread", {**args, "itemCursor": cursor})
+                    break
+                except BridgeError as error:
+                    if error.code not in {"native_oversized", "native_read_failed"}:
+                        raise
+                    limit = next(smaller_pages, None)
+                    if limit is None:
+                        raise
+                    args["itemLimit"] = limit
             if part.get("threadId") != thread_id or part.get("turnId") != turn["id"]:
                 raise BridgeError("protocol_error", "分段正文与请求的对话或轮次不一致。")
             envelope = {key: value for key, value in part.items() if key not in {"items", "nextItemCursor"}}
@@ -329,6 +346,12 @@ def coverage_flags(page_or_turn: dict[str, Any], *, ignore_command_previews: boo
                 if (ignore_command_previews and value.get("type") == "commandExecution"
                         and key in {"command", "commandTruncated"}):
                     continue
+                # The desktop clips MCP argument previews independently of
+                # message text and tool results. Ignore only that boolean.
+                if (ignore_command_previews and value.get("type") == "mcpToolCall"
+                        and key == "argumentsPreview" and isinstance(item, dict)
+                        and item.get("truncated") is True):
+                    item = {k: v for k, v in item.items() if k != "truncated"}
                 location = f"{path}.{key}" if path else key
                 name = key.lower()
                 if ("truncat" in name and item not in (None, False, 0, "", [])) or (

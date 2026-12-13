@@ -399,6 +399,28 @@ def _valid_completed(turn):
         return False
 
 
+def _covered_legacy_turn(previous, turn, boundary):
+    """Missing starts are never acceptable for new work or checkpoint writes."""
+    identity = turn.get("id")
+    versions = previous.get("turns")
+    if (previous.get("coverage") != "all_available_turns_read" or previous.get("pending")
+            or not isinstance(versions, dict) or not isinstance(identity, str) or not identity.strip()
+            or turn.get("status") != "completed" or turn.get("startedAt") is not None):
+        return False
+    try:
+        if not 0 < stamp(turn.get("completedAt")) <= boundary:
+            return False
+    except (ValueError, TypeError, OverflowError):
+        return False
+    if identity in versions and not _same_turn_version(versions[identity], turn):
+        return False
+    # A cursor alone offers earlier items of an already covered turn. Explicit
+    # truncation, loading errors or incomplete messages still need review.
+    from bridge import coverage_flags
+    flags = coverage_flags(turn, ignore_command_previews=True)
+    return all(reason == "nextItemCursor" for reason in flags["reasons"])
+
+
 def select_turns(state, thread_id, turns, *, after=None, until=None):
     previous = state["threads"].get(thread_id, {})
     seen = previous.get("turns", {})
@@ -418,6 +440,8 @@ def select_turns(state, thread_id, turns, *, after=None, until=None):
                 pending.append(turn)
                 continue
         if not _valid_completed(turn):
+            if state.get("version") == 1 and _covered_legacy_turn(previous, turn, boundary):
+                continue
             pending.append(turn)
             continue
         version = seen.get(turn["id"])

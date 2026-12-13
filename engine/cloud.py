@@ -1,6 +1,7 @@
 """Owner-private Site service access, with a Windows-protected local token."""
 import base64
 import ctypes
+import gzip
 import json
 import os
 import re
@@ -64,12 +65,18 @@ class Cloud:
             token = protect(self.token_path.read_bytes(), decrypt=True).decode("utf-8")
         except (OSError, UnicodeError) as error:
             raise CloudError("cloud_auth", "无法使用当前电脑保存的线上服务凭据") from error
-        req = urllib.request.Request(self.url + "/api/workspace/" + path,
-            data=data if binary else json.dumps(data, ensure_ascii=False).encode("utf-8") if data is not None else None,
-            headers={"OAI-Sites-Authorization": "Bearer " + token,
-                     "Content-Type": "application/octet-stream" if binary else "application/json"})
+        content_type = "application/octet-stream" if binary else "application/json"
+        body = data if binary or data is None else json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        snapshot = path == "agent/snapshot" and not binary and body is not None
+        if snapshot and len(body) >= 1024 * 1024:
+            # Old Sites accept JSON only. Never retry a write to guess protocol support.
+            if self.request("health").get("snapshot_encoding") == "gzip":
+                body = gzip.compress(body, compresslevel=3)
+                content_type = "application/gzip"
+        req = urllib.request.Request(self.url + "/api/workspace/" + path, data=body,
+            headers={"OAI-Sites-Authorization": "Bearer " + token, "Content-Type": content_type})
         try:
-            with urllib.request.urlopen(req, timeout=45) as response:
+            with urllib.request.urlopen(req, timeout=150 if snapshot else 45) as response:
                 payload = response.read()
                 return payload if raw else json.loads(payload)
         except urllib.error.HTTPError as e:

@@ -64,7 +64,8 @@ const progressWords=/更新|进度|进展|改动|变化|新增|动态|记录|做
 const soft=new Set(["步骤","发布","交付","文件","检查","更新","统计","项目","成果","记录","完成","操作","查询","codex","id","没有","日期","总结","知识","使用","采用","分开","不能","直接","整理"]);
 const words=new Set([...soft,"合服","重名","安装包","windows","字幕","转写","飞书","归档","新增","重复","旧文件","旧线程","线程","自动任务","日报","登录用户数","用户数","登录","活跃","除以","统计口径","战力","付费","分组","规则","边界","名单","技能名","技能","术语","中文","数据","校验","权限","错误","失败","重试","取消","来源","同步","备份","回滚","报告","维护","测试","结果","版本"]);
 const wordPattern=new RegExp([...words].sort((a,b)=>b.length-a.length||(a<b?-1:a>b?1:0)).join("|"),"g");
-const sourcePlaceholder=/仅收录来源|仅登记来源|仅收录元数据|未读取或总结正文|未读取正文/;
+// A receipt status line, not a table cell or an explanation of the status.
+const sourcePlaceholder=/^[ \t]*(?:[-*+>][ \t]+)?(?:\*\*)?(?:(?:状态|收录状态)[：:][ \t]*)?(?:本条|本页|本文|本次|本文件|该文件|本笔记|已检查材料[，,])?(?:仅(?:收录|登记|记录)(?:来源|元数据|飞书入口)|未读取(?:或总结)?正文)(?=(?:\*\*)?[ \t]*(?:[，,。；;：:！!]|[\r\n]|$))/m;
 const searchText=(value:string)=>{
   let text=canonical(plain(value));
   if(/先.{0,50}再/.test(text))text+=" 步骤";
@@ -143,6 +144,10 @@ export function searchSnapshot(snapshot:SearchSnapshot,query:string,limit=50) {
   const sources=(snapshot.sources||[]).filter((p:SearchPassage)=>!p.archived&&p.searchable!==false&&!referenceOnly(p));
   let intent=canonical(query).trim().replace(/\s+/g," ");
   const recent=intent.search(recentQuery)>=0;
+  const receipts=new Set<string>();
+  if(recent)for(const note of snapshot.notes||[]) {
+    if(!note.archived&&note.searchable!==false&&sourcePlaceholder.test(note.markdown))receipts.add(note.id);
+  }
   // Prefer declared projects to a loose alias such as "术语" or "播客".
   const names=new Set<string>();
   for(const p of sources) {
@@ -217,7 +222,7 @@ export function searchSnapshot(snapshot:SearchSnapshot,query:string,limit=50) {
   const ranked=sources.map<SearchHit | null>((p:SearchPassage)=>{
     if(exampleForAnotherSubject(p,requested,focus,terms,p.relative||noteRelative.get(p.note_id)||""))return null;
     if(!query||(!requested.length&&!terms.length&&!named&&!recent))return null;
-    if(recent&&(p.maintenance||p.navigation||sourcePlaceholder.test(p.text)))return null;
+    if(recent&&(p.maintenance||p.navigation||receipts.has(p.note_id)||sourcePlaceholder.test(p.text)))return null;
     const [text,heading]=rows!.get(p.id)!,combined=heading+text;
     if(named&&named!==searchText(p.project)&&!heading.includes(named))return null;
     if(identifiers.some(term=>!combined.includes(term)))return null;
