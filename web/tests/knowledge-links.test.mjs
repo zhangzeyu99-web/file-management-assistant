@@ -65,10 +65,10 @@ test("heading lookup waits for the destination body and ignores a cancelled navi
 test("Markdown dispatches the full wiki target and exposes destination headings", () => {
   const source = fs.readFileSync(new URL("../components/Markdown.tsx", import.meta.url), "utf8");
   const code = ts.transpileModule(source, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX}}).outputText;
-  const module = {exports: {}};
-  vm.runInNewContext(code, {exports: module.exports, module, require: createRequire(import.meta.url)});
+  const testModule = {exports: {}};
+  vm.runInNewContext(code, {exports: testModule.exports, module: testModule, require: createRequire(import.meta.url)});
   let target;
-  const tree = module.exports.default({text: "## 三日口径\n\n[[90 历史/甲/原始依据#三日口径|查看依据]]", onWikiLink: value => {target = value;}});
+  const tree = testModule.exports.default({text: "## 三日口径\n\n[[90 历史/甲/原始依据#三日口径|查看依据]]", onWikiLink: value => {target = value;}});
   const elements = [];
   function visit(node) {
     if (Array.isArray(node)) return node.forEach(visit);

@@ -9,16 +9,18 @@ from bridge import NativeCodexBridge, CodexModel, BridgeError, turn_evidence, co
 
 with NativeCodexBridge() as native:
     recent = native.list_threads(limit=50)
+    if native.supports_history:
+        active = native.list_history(archived=False, limit=50, cursor=None)
     archived = native.list_archived_threads(limit=50, cursor=None)
     page = native.read_thread(
-        "真实线程 ID", turn_limit=5, cursor=None, include_outputs=True,
+        "真实线程 ID", turn_limit=5, cursor=None, include_outputs=False,
         max_output_chars_per_item=20000,
     )
     # 原生结构保留：page["thread"], page["page"], page["turns"]。
     # page["page"]["nextCursor"] 交给下次 read_thread，不能自行解码或伪造。
-    # 只有增量选择器确认要处理的轮次，才交给模型；reasoning 不作为证据。
-    evidence = [turn_evidence(turn) for turn in page["turns"]]
-    incomplete = coverage_flags(page)  # explicit truncation/error is partial
+    # 只续读增量选择器确认要处理的已完成轮次，实际调用见 Runtime._read_new_turns。
+    # full = native.complete_turn_items(page["thread"]["id"], selected_turn, host_id=host_id)
+    # 先检查分页与正文完整性，再用 turn_evidence(full) 提取证据。
 
 text = CodexModel().generate("本次任务和有界材料", timeout=300)
 # generate 返回 str。需要用量/执行事件时使用 generate_result，返回 JSON 对象。
@@ -50,11 +52,13 @@ text = CodexModel().generate("本次任务和有界材料", timeout=300)
 
 桌面退出或重启可能使原管道失效；服务应显示来源未连接/读取失败，重新取得有效桌面连接后再试。当前桥接不能据此宣称 Windows 登录后、桌面未启动时仍可读取线程。
 
-最近线程接口只支持最多 50 个非置顶线程，置顶完整返回；没有活跃列表分页参数。调用方必须据边界判断覆盖是否完整，不能将一次满页宣称为全账号完整检查。归档与轮次支持 `nextCursor` 分页。
+连接时按桌面 `tools/list` 声明选择接口。最近列表用于取得置顶线程和主机。支持 `list_threads(mode="history", source="codex")` 的桌面，按主机分别翻完活跃与归档目录，两个目录独立使用各自的 `nextCursor`。旧版桌面保留 `list_archived_threads`，最近列表满 50 条仍标记范围不完整。目录分页失败会保留已取得的条目和未完成标记。
+
+轮次分页用 `page.nextCursor`。单轮正文尾段还可能带有 `nextItemCursor`，需通过 `read_thread(itemCursor=...)` 获取更早的分段。只对本次选中的已完成轮次续读，按线程和轮次核对身份后，将各段依次放到正文前面。缺页、游标重复、身份不符或正文仍有截断时，该轮不登记，其他已完整读取的轮次仍可正常处理。
 
 原生 `read_thread` 可能截断过长项目或失败；本桥接保留原结构及错误，不替调用方声称完整。`coverage_flags(page)` 对任意层级的明确 `*truncat*` 标记、partial 状态、error、非完整 itemsView 和明确截断文字返回 `partial:true` 与字段位置；正常 `page.hasMore` 仅表示还需翻页，不自动等于内容截断。原生明确超限错误转为 `native_oversized`。增量算法应保留 `status/startedAt/completedAt/page/items` 和所有部分覆盖边界，只在笔记落盘、读回后 ack。
 
-`turn_evidence()` 默认只提供用户与助手可见消息，排除 reasoning、内部摘要、工具命令和参数，对常见凭据格式做脱敏。必要时显式 `include_tool_results=True`，也只保留状态、退出码和结果文字等少量字段。不要把完整原生响应直接传入模型。
+`turn_evidence()` 默认只提供用户与助手可见消息，排除 reasoning、内部摘要、工具命令和参数，对常见凭据格式做脱敏。增量总结检查正文时仅忽略 `commandExecution` 的命令预览及其 `commandTruncated` 标识。消息、输出、分页或轮次本身截断仍计为未完成。必要时显式 `include_tool_results=True`，也只保留状态、退出码和结果文字等少量字段，并使用完整截断检查。不要把完整原生响应直接传入模型。
 
 ## JSON CLI
 

@@ -104,7 +104,7 @@ export default function MigrationPanel({ mode, online, setupRequired, exportJobI
   const exportRequest = useRef("");
   const activated = useRef("");
   const callbacks = useRef({ onActivated, onJobsChanged });
-  callbacks.current = { onActivated, onJobsChanged };
+  useEffect(() => { callbacks.current = { onActivated, onJobsChanged }; }, [onActivated, onJobsChanged]);
 
   const releaseUpload = useCallback((id: string) => {
     const existing = cleanups.current.get(id);
@@ -126,32 +126,35 @@ export default function MigrationPanel({ mode, online, setupRequired, exportJobI
 
   useEffect(() => {
     let active = true;
-    void refreshStatus().then(next => {
-      if (active && !next.configured && next.mode === "local") {
-        setExportId(""); setExportJob(null); remember(EXPORT_KEY, "");
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      void refreshStatus().then(next => {
+        if (active && !next.configured && next.mode === "local") {
+          setExportId(""); setExportJob(null); remember(EXPORT_KEY, "");
+        }
+      }).catch(cause => { if (active) setStatusError(cause); });
+      setExportId(exportJobId || recalled(EXPORT_KEY));
+      if (mode !== "cloud") {
+        const saved = recalled(OPERATION_KEY);
+        if (saved) {
+          try {
+            const previous = JSON.parse(saved);
+            if (typeof previous.operation_id === "string") {
+              setOperationId(previous.operation_id); setPhase("importing");
+              if (typeof previous.upload_id === "string") setUploadId(previous.upload_id);
+              if (typeof previous.destination === "string") setDestination(previous.destination);
+              if (previous.preview?.ready && previous.preview.summary) setPreview(previous.preview);
+              currentUpload.current = { id: previous.upload_id || "", committed: true };
+            } else if (previous.committed && typeof previous.upload_id === "string" && previous.preview?.ready) {
+              setUploadId(previous.upload_id); setPreview(previous.preview);
+              setDestination(previous.destination || previous.preview.destination);
+              setCommitUncertain(true); setPhase("ready");
+              currentUpload.current = { id: previous.upload_id, committed: true };
+            }
+          } catch { setOperationId(saved); }
+        }
       }
-    }).catch(cause => { if (active) setStatusError(cause); });
-    setExportId(exportJobId || recalled(EXPORT_KEY));
-    if (mode !== "cloud") {
-      const saved = recalled(OPERATION_KEY);
-      if (saved) {
-        try {
-          const previous = JSON.parse(saved);
-          if (typeof previous.operation_id === "string") {
-            setOperationId(previous.operation_id); setPhase("importing");
-            if (typeof previous.upload_id === "string") setUploadId(previous.upload_id);
-            if (typeof previous.destination === "string") setDestination(previous.destination);
-            if (previous.preview?.ready && previous.preview.summary) setPreview(previous.preview);
-            currentUpload.current = { id: previous.upload_id || "", committed: true };
-          } else if (previous.committed && typeof previous.upload_id === "string" && previous.preview?.ready) {
-            setUploadId(previous.upload_id); setPreview(previous.preview);
-            setDestination(previous.destination || previous.preview.destination);
-            setCommitUncertain(true); setPhase("ready");
-            currentUpload.current = { id: previous.upload_id, committed: true };
-          }
-        } catch { setOperationId(saved); }
-      }
-    }
+    });
     return () => { active = false; };
   }, [refreshStatus, exportJobId, mode]);
 

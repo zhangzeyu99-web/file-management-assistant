@@ -7,9 +7,9 @@ import ts from "typescript";
 
 const source = fs.readFileSync(new URL("../components/Markdown.tsx", import.meta.url), "utf8");
 const code = ts.transpileModule(source, {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX}}).outputText;
-const module = {exports: {}};
-vm.runInNewContext(code, {exports: module.exports, module, require: createRequire(import.meta.url)});
-const Markdown = module.exports.default;
+const testModule = {exports: {}};
+vm.runInNewContext(code, {exports: testModule.exports, module: testModule, require: createRequire(import.meta.url)});
+const Markdown = testModule.exports.default;
 const citations = [{id: "p_first", title: "步骤"}, {id: "n_second", title: "活跃与付费计算"}];
 function elements(tree) {
   const found = [];
@@ -39,11 +39,11 @@ test("numbered references are bounded by saved sources; ordinary notes and code 
 
 test("legacy footer is removed once while factual source text and code remain; exports retain working links", () => {
   const text = "结论[来源 2][来源 2]。\n\n来源记录日期为八月，事件日期未确认。\n\n来源：来源 2《活跃与付费计算》。所给材料未附原文链接。\n\n```txt\n来源：来源 1 示例\n[来源 1]\n```";
-  const cleaned = module.exports.cleanAnswer(text);
+  const cleaned = testModule.exports.cleanAnswer(text);
   assert.ok(!cleaned.includes("所给材料未附原文链接"));
   assert.ok(cleaned.includes("来源记录日期为八月"));
   assert.ok(cleaned.includes("来源：来源 1 示例\n[来源 1]"));
-  const exported = module.exports.answerForExport(text, citations, "https://fixture.invalid");
+  const exported = testModule.exports.answerForExport(text, citations, "https://fixture.invalid");
   assert.equal(exported.split("[2](https://fixture.invalid/#note=n_second)").length - 1, 1);
   assert.ok(exported.includes("2. [活跃与付费计算](https://fixture.invalid/#note=n_second)"));
   assert.ok(exported.includes("[来源 1]\n```"));

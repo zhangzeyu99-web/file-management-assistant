@@ -10,6 +10,7 @@
   "runtime_roots": [],
   "exclude_dir_names": [".git", ".obsidian", ".codex", ".openclaw", "node_modules", "__pycache__", ".venv"],
   "cloud_url": "",
+  "codex_model": "",
   "feishu_enabled": false,
   "feishu_video_owner": "",
   "port": 8767,

@@ -48,7 +48,9 @@ export default function SummarizeDialog({ online, request, onClose, onStart, onA
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    setPreview(null); setError(null); setStage(online ? "正在查找新增内容…" : "等待本机连接后读取候选内容");
+    void Promise.resolve().then(() => {
+      if (!cancelled) { setPreview(null); setError(null); setStage("正在查找新增内容…"); }
+    });
     const requestId = crypto.randomUUID();
     let owned: Task | null = null;
     const cancelOwned = (id: string) => { void request(`jobs/${id}/cancel`, {}).catch(() => undefined); };

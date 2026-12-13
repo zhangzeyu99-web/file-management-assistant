@@ -3,6 +3,7 @@ import base64
 import copy
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -10,10 +11,11 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from engine.cloud import CloudError
 from engine.incremental import load_state, path_key
 from engine.ingest import extract_path
 from engine.jobs import JobStore
-from engine.runtime import Runtime
+from engine.runtime import Cancelled, Runtime
 
 
 PLAN_TEXT = """# 热血测试方案
@@ -270,6 +272,77 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(0, done["result"]["timings"]["model_calls"])
         self.assertEqual(0, done["result"]["timings"]["model_ms"])
         self.assertTrue(done["result"]["timings"]["cache_hit"])
+
+    def test_answer_model_follows_original_completion_on_retry_and_keeps_legacy_unknown(self):
+        self.runtime.model = None
+        self.runtime.cfg["codex_model"] = "gpt-5.5"
+        payload = {"query": "合服前核对什么？", "ids": self.note_ids()[:1]}
+        job = self.runtime.create("answer", payload)
+        stdout = "\n".join(json.dumps(event) for event in [
+            {"type": "thread.started", "thread_id": "private-thread"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "核对开服日期"}},
+            {"type": "turn.completed", "model": "gpt-5.5-test", "extra": "private-output"},
+        ])
+        with patch("bridge.model.cli_command", return_value=["codex.exe"]), \
+                patch("bridge.model.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout)) as run:
+            result = execute_one(self.runtime, job)["result"]
+        run.assert_called_once()
+        identity = {"provider": "codex-cli", "requested": "gpt-5.5", "reported": "gpt-5.5-test",
+                    "reasoning_effort": "low"}
+        self.assertEqual(result["timings"]["model"], identity)
+        self.assertNotIn("private-", json.dumps(result))
+
+        self.runtime.model = None
+        self.runtime.cfg["codex_model"] = "gpt-6-test"
+        cache = self.runtime.data / "runs" / job["id"] / "generation.json"
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        cached["model"]["extra"] = "private-cache"
+        cache.write_text(json.dumps(cached), encoding="utf-8")
+        with patch.object(self.runtime, "_get_model", side_effect=AssertionError("must use cache")):
+            retry = self.runtime.create("answer", {**payload, "retry_of": job["id"]})
+            reused = execute_one(self.runtime, retry)["result"]
+            self.assertEqual(reused["timings"]["model"], identity)
+            self.assertEqual(reused["timings"]["model_calls"], 0)
+            self.assertEqual(reused["markdown"], result["markdown"])
+            cache.rename(cache.with_suffix(".md"))
+            cache.with_suffix(".md").write_text("旧版回答", encoding="utf-8")
+            retry = self.runtime.create("answer", {**payload, "retry_of": job["id"]})
+            legacy = execute_one(self.runtime, retry)["result"]
+            self.assertNotIn("model", legacy["timings"])
+            self.assertTrue(legacy["timings"]["cache_hit"])
+            self.assertEqual(legacy["markdown"], "旧版回答")
+
+    def test_transient_progress_timeout_retries_the_same_owner_without_reclaim(self):
+        runtime = self.runtime
+        runtime.current = {"remote": True, "job": {"id": "weekly"}, "stage": "准备", "lost": False}
+        with patch.object(runtime.cloud, "request", side_effect=[CloudError("cloud_timeout", "超时"),
+                                                                {"ok": True}]) as send:
+            runtime.progress("检查目录")
+        self.assertFalse(runtime.current["lost"])
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+        send.assert_called_with("agent/jobs/weekly", {"owner": runtime.owner, "stage": "检查目录", "result": None})
+
+    def test_failed_heartbeat_stops_renewing_and_never_retries_a_cancellation(self):
+        runtime = self.runtime
+        for code, attempts in (("cloud_unavailable", 2), ("cloud_request_conflict", 1), ("cloud_auth", 1)):
+            with self.subTest(code=code):
+                runtime.current = {"remote": True, "job": {"id": "weekly"}, "stage": "准备", "lost": False}
+                with patch.object(runtime.stop, "wait", side_effect=[False, False, False, True]), \
+                        patch.object(runtime.cloud, "request", side_effect=CloudError(code, "失败")) as send:
+                    runtime._heartbeat()
+                    self.assertTrue(runtime.current["lost"])
+                    with self.assertRaises(Cancelled):
+                        runtime.progress("保存")
+                self.assertEqual(send.call_count, attempts)
+
+    def test_result_and_terminal_writes_are_not_replayed_on_timeout(self):
+        context = {"remote": True, "job": {"id": "weekly"}}
+        for fields in ({"status": "completed"}, {"stage": "同步", "result": {"notes": []}}):
+            with patch.object(self.runtime.cloud, "request", side_effect=CloudError("cloud_timeout", "超时")) as send:
+                with self.assertRaises(CloudError):
+                    self.runtime._remote_update(context, **fields)
+                send.assert_called_once()
 
     def test_answer_cloud_cancel_and_expired_lease_still_block_terminal_result(self):
         for failure in ("cancel", "lease"):

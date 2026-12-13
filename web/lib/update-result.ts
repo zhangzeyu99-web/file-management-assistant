@@ -186,8 +186,7 @@ export async function submitSummarySelection<T extends { id: string }>(
   return job;
 }
 
-export function updateStatusText(job: UpdateJob, jobs: UpdateJob[] = []): string {
-  const view = updateJobView(job, jobs);
+export function updateStatusText(job: UpdateJob, jobs: UpdateJob[] = [], view = updateJobView(job, jobs)): string {
   if (view.superseded) return "已补跑";
   if (view.active) return job.status === "queued" ? "等待执行" : "正在整理";
   if (view.pending.length) return `${view.pending.length} 项待补`;

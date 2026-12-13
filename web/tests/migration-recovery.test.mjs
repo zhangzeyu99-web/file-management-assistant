@@ -34,8 +34,8 @@ function fixture({fetchImpl, storage = new Map(), mode = "local", online = true}
       }
     },
   };
-  const module = {exports: {}};
-  const context = {module, exports: module.exports,
+  const testModule = {exports: {}};
+  const context = {module: testModule, exports: testModule.exports,
     require(name) {
       if (name === "react") return React;
       if (name === "react/jsx-runtime") return {jsx: create, jsxs: create, Fragment: Symbol.for("fragment")};
@@ -59,7 +59,7 @@ function fixture({fetchImpl, storage = new Map(), mode = "local", online = true}
   vm.runInNewContext(code, context);
   function render() {
     stateIndex = refIndex = callbackIndex = effectIndex = 0;
-    tree = module.exports.default({mode, online, onActivated: async () => {}, onJobsChanged: async () => {}});
+    tree = testModule.exports.default({mode, online, onActivated: async () => {}, onJobsChanged: async () => {}});
     for (const i of pending.splice(0)) effects[i].cleanup = effects[i].run();
     return tree;
   }
@@ -78,7 +78,7 @@ function fixture({fetchImpl, storage = new Map(), mode = "local", online = true}
   function location() { return nodes(tree).find(node => node.props?.id === "migration-destination"); }
   function notices() { return nodes(tree).filter(node => node.type === Recovery); }
   async function ready() { render(); await settle(); render(); await settle(); render(); }
-  return {render, ready, button, input, location, notices, requests, storage, text: () => text(tree), exports: module.exports,
+  return {render, ready, button, input, location, notices, requests, storage, text: () => text(tree), exports: testModule.exports,
     close() { for (const effect of effects) effect?.cleanup?.(); timers.clear(); }};
 }
 

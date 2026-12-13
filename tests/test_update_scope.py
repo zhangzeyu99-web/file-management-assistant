@@ -179,9 +179,11 @@ class UpdateScopeTests(unittest.TestCase):
         error = first["result"]["errors"][0]
         self.assertEqual("limited", error["thread_id"])
         self.assertEqual("native_oversized", error["error_code"])
+        self.assertEqual([("limited", None), ("limited", None)], self.native.reads)
+        self.native.reads.clear()
         second = self.run_job()
         self.assertEqual("completed", second["status"])
-        self.assertEqual([("limited", None)], self.native.reads)
+        self.assertEqual([], self.native.reads)
         self.assertEqual(before, self.state_path.read_bytes())
         preview = self.run_job("update_preview")
         self.assertFalse(preview["result"]["candidates"][0]["selected"])

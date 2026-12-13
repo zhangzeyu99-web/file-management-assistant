@@ -209,7 +209,10 @@ test("latest receipt shows named outcomes and a direct repair action without exp
   assert.ok(text.includes("已跳过总结 · 104 项"));
   assert.ok(!text.includes("项目甲规则5"), "only five named note entrances are expanded");
   assert.ok(renderedText(tree, true).includes("项目甲规则6"));
-  const buttons = elements(tree, "button");buttons[0].props.onClick();assert.equal(opened, "n_0");
+  assert.ok(text.indexOf("待补") < text.indexOf("已完成"), "show actionable issues before the long list of notes");
+  const buttons = elements(tree, "button");
+  buttons.find(button => renderedText(button) === "项目甲规则0").props.onClick();
+  assert.equal(opened, "n_0");
   buttons.find(button => renderedText(button) === "添加正文").props.onClick(); assert.equal(added, true);
   assert.ok(!buttons.some(button => renderedText(button).includes("重试")));
   assert.ok(!renderedText(tree, true).includes("D:\\private"));

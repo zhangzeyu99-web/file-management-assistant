@@ -16,7 +16,8 @@ from urllib.parse import quote
 
 from bridge import BridgeError, CodexModel, NativeCodexBridge, turn_evidence
 from bridge.classification import is_automation_evidence
-from .cloud import Cloud
+from bridge.model import model_identity
+from .cloud import Cloud, CloudError
 from .content_policy import ARCHIVE_PROMPT, parse_summary, source_only_reason, validate_note
 from .incremental import (CheckpointStore, atomic_json, load_state, normalize_turn,
                           path_key, plan_local, select_plan, select_turns, stamp, turn_version, writer_lock)
@@ -327,8 +328,18 @@ class Runtime:
             failure = (fields.get("result") or {}).get("failure")
             fields["error"] = (failure or user_error(fields["error"]))["message"]
         if context["remote"]:
-            return self.cloud.request("agent/jobs/" + context["job"]["id"],
-                                      {"owner": self.owner, **fields})
+            endpoint = "agent/jobs/" + context["job"]["id"]
+            payload = {"owner": self.owner, **fields}
+            try:
+                return self.cloud.request(endpoint, payload)
+            except CloudError as error:
+                # Only retry a progress-only lease renewal. The same request
+                # still checks owner, lease and cancellation on the server.
+                if (error.code not in {"cloud_timeout", "cloud_unavailable"}
+                        or "stage" not in fields or "status" in fields or fields.get("result") is not None
+                        or fields.get("error") or self.stop.is_set()):
+                    raise
+                return self.cloud.request(endpoint, payload)
         return self.jobs.update(context["job"]["id"], self.owner, **fields)
 
     def progress(self, stage, result=None):
@@ -360,7 +371,7 @@ class Runtime:
                 except Exception as e:
                     self.connection.update(cloud_connected=False, error=str(e))
             with self.active:
-                if self.current:
+                if self.current and not self.current.get("lost"):
                     try:
                         self._remote_update(self.current, stage=self.current["stage"])
                     except Exception:
@@ -590,7 +601,8 @@ class Runtime:
     def _get_model(self):
         if self.model is None:
             try:
-                self.model = CodexModel(cwd=Path(__file__).resolve().parents[1] / "bridge")
+                self.model = CodexModel(cwd=Path(__file__).resolve().parents[1] / "bridge",
+                                        requested_model=self.cfg.get("codex_model"))
             except BridgeError as error:
                 if error.code != "model_unavailable":
                     raise
@@ -600,10 +612,18 @@ class Runtime:
         return self.model
 
     def _generate(self, task, text, *, cache=None, label="AI 正在整理", timings=None):
+        answer_cache = cache is not None and cache.suffix == ".json"
         if cache and cache.exists():
             if timings is not None:
                 timings["cache_hit"] = True
                 timings["prepare_ms"] = max(0, int(time.time() * 1000) - timings["worker_started_at"])
+            if answer_cache:
+                cached = json.loads(cache.read_text(encoding="utf-8"))
+                identity = cached.get("model")
+                if (timings is not None and isinstance(identity, dict)
+                        and identity.get("provider") == "codex-cli" and identity.get("reasoning_effort") == "low"):
+                    timings["model"] = model_identity(identity.get("requested"), identity.get("reported"))
+                return cached["markdown"]
             return cache.read_text(encoding="utf-8")
         self.progress(label)
         model = self._get_model()
@@ -619,6 +639,10 @@ class Runtime:
             timings["model_calls"] += 1
             model_started = time.monotonic()
             try:
+                if answer_cache and hasattr(model, "generate_result"):
+                    response = model.generate_result(prompt, timeout=600)
+                    timings["model"] = response["model"]
+                    return response["text"]
                 return model.generate(prompt, timeout=600)
             finally:
                 timings["model_ms"] = round(timings["model_ms"] + (time.monotonic() - model_started) * 1000, 1)
@@ -643,7 +667,11 @@ class Runtime:
             raise RuntimeError("模型正文含 U+FFFD 替换字符，未保存；请重试")
         if "\x00" in result:
             raise RuntimeError("模型正文含 U+0000 空字符，未保存；请重试")
-        if cache:
+        if answer_cache:
+            # Persist the final answer and its identity together, even across a
+            # failed terminal write. Intermediate chunks remain plain Markdown.
+            atomic_json(cache, {"markdown": result, "model": (timings or {}).get("model")})
+        elif cache:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(result, encoding="utf-8")
         return result
@@ -717,6 +745,10 @@ class Runtime:
                                for index, item in enumerate(sources["items"]))
         path, journal = self._journal(job)
         cache = path.parent / "generation.md"
+        if job["kind"] == "answer" and not cache.exists():
+            # Existing .md answers predate model reporting. Reuse without
+            # attributing the current machine's model to those old answers.
+            cache = cache.with_suffix(".json")
         timings = self.current.get("timings") if self.current and self.current["job"]["id"] == job["id"] else None
         if job["kind"] == "answer":
             material = "\n\n".join(
@@ -831,43 +863,54 @@ class Runtime:
             warnings.append("部分 Codex 主机不可用，未检查这些主机的对话")
         if response.get("unavailableSources"):
             warnings.append("部分原生对话来源不可用，不能声称全部来源已检查")
-        # Native recent list is bounded, so a full page is not evidence of full coverage.
-        if len(response.get("threads", [])) >= 50:
+        # The sidebar is only a seed (pinned chats and hosts). New desktops
+        # expose separate, pageable active and archived Codex histories.
+        paged = getattr(native, "supports_history", False) is True
+        if not paged and len(response.get("threads", [])) >= 50:
             warnings.append("最近对话达到接口上限，活跃线程范围可能不完整")
         # Public list_threads returns flat rows; hostId belongs to each row.
         # Always include the calling host, including when its active list is empty.
         hosts = [None] + sorted({row["hostId"] for row in rows
                                if row.get("kind", "codex") == "codex" and row.get("hostId")})
-        listed_hosts = set()
-        for host in hosts:
-            if host is not None and host in listed_hosts:
-                continue
-            cursor, seen = None, set()
-            while True:
-                try:
-                    page = native.list_archived_threads(limit=50, cursor=cursor, host_id=host)
-                except Cancelled:
-                    raise
-                except Exception:
-                    warnings.append("部分归档线程读取失败，已取得的线程仍继续处理")
-                    break
-                archived = page.get("threads", page.get("items", []))
-                if host:
-                    archived = [{**row, "hostId": row.get("hostId") or host} for row in archived]
-                rows.extend(archived)
-                listed_hosts.update(row["hostId"] for row in archived if row.get("hostId"))
-                next_cursor = page.get("nextCursor") or page.get("next_cursor") or page.get("page", {}).get("nextCursor")
-                if page.get("page", {}).get("hasMore") and not next_cursor:
-                    warnings.append("归档仍有下一页但缺少游标，未检查完整")
-                    break
-                if not next_cursor:
-                    break
-                if next_cursor in seen:
-                    warnings.append("归档游标重复，未声称覆盖完整")
-                    break
-                seen.add(next_cursor)
-                cursor = next_cursor
-                self.progress("正在检查归档线程元数据")
+        for archived in ([False, True] if paged else [True]):
+            label = "归档" if archived else "活跃"
+            listed_hosts = set()
+            for host in hosts:
+                if host is not None and host in listed_hosts:
+                    continue
+                cursor, seen = None, set()
+                while True:
+                    try:
+                        if archived:
+                            page = native.list_archived_threads(limit=50, cursor=cursor, host_id=host)
+                        else:
+                            page = native.list_history(archived=False, limit=50, cursor=cursor, host_id=host)
+                    except Cancelled:
+                        raise
+                    except Exception:
+                        warnings.append(f"部分{label}线程读取失败，已取得的线程仍继续处理")
+                        break
+                    batch = page["threads"]
+                    if host:
+                        batch = [{**row, "hostId": row.get("hostId") or host} for row in batch]
+                    rows.extend(batch)
+                    listed_hosts.update(row["hostId"] for row in batch if row.get("hostId"))
+                    if page.get("unavailableHosts") or page.get("unavailableSources"):
+                        warnings.append(f"部分{label}对话来源不可用，未检查完整")
+                    info = page.get("page", {})
+                    next_cursor = page.get("nextCursor") or page.get("next_cursor") or info.get("nextCursor")
+                    if not next_cursor:
+                        missing = (paged and len(batch) >= 50 and "nextCursor" not in page
+                                   and "nextCursor" not in info and info.get("hasMore") is not False)
+                        if missing or page.get("hasMore") or info.get("hasMore"):
+                            warnings.append(f"{label}对话缺少分页游标，未检查完整")
+                        break
+                    if not isinstance(next_cursor, str) or next_cursor in seen:
+                        warnings.append(f"{label}对话分页游标无效或重复，未检查完整")
+                        break
+                    seen.add(next_cursor)
+                    cursor = next_cursor
+                    self.progress(f"正在检查{label}对话目录")
         unique = {}
         for row in rows:
             if not row.get("id") or row.get("kind", "codex") != "codex":
@@ -901,7 +944,7 @@ class Runtime:
                     reason_code, reason = "interrupted", "轮次已中断，尚未完成"
                 elif normalized in {"failed", "error"}:
                     reason_code, reason = "failed_turn", "轮次执行失败，尚未形成已完成内容"
-                elif coverage_flags(turn)["partial"]:
+                elif coverage_flags(turn, ignore_command_previews=True)["partial"]:
                     reason_code, reason = "truncated", "轮次正文截断或未完整加载，尚未登记"
                 elif status == "completed":
                     reason_code, reason = "invalid_metadata", "完成时间或轮次标识不完整，尚未登记"
@@ -918,15 +961,22 @@ class Runtime:
                 outstanding_reasons.append(detail)
 
         boundary = stamp(previous.get("through") if previous else metadata.get("after"))
+        turn_limit = 5
         while True:
             try:
                 response = native.read_thread(tid, cursor=cursor, host_id=metadata.get("hostId"),
-                                              include_outputs=False, turn_limit=5, max_output_chars_per_item=20000)
+                                              include_outputs=False, turn_limit=turn_limit, max_output_chars_per_item=20000)
             except Cancelled:
                 raise
             except Exception as error:
-                errors.append("原生轮次分页读取失败：" + str(error))
                 code = getattr(error, "code", "native_read")
+                # Some large desktop histories reject a multi-turn page but
+                # accept the same cursor at limit 1. Downgrade once per thread.
+                if turn_limit > 1 and code in {"native_read_failed", "native_oversized"}:
+                    turn_limit = 1
+                    self.progress(progress_label or "正在逐轮续读较长对话")
+                    continue
+                errors.append("原生轮次分页读取失败：" + str(error))
                 error_codes.append(code)
                 pending_page("read_limit" if code == "native_oversized" else "pagination_incomplete",
                     "内容超过原生读取限制，分页未读完" if code == "native_oversized" else
@@ -950,7 +1000,19 @@ class Runtime:
                 errors.append("原生来源返回内容截断")
                 break
             for turn in chosen["turns"]:
-                flags = coverage_flags(turn)
+                if turn.get("nextItemCursor") is not None:
+                    try:
+                        turn = native.complete_turn_items(tid, turn, host_id=metadata.get("hostId"),
+                            on_page=lambda: self.progress(progress_label or "正在续读本轮对话正文"))
+                    except Cancelled:
+                        raise
+                    except Exception as error:
+                        pending.append(turn)
+                        pending_detail(turn, reason_code="pagination_incomplete", reason="本轮分段正文未读完，尚未登记")
+                        error_codes.append(getattr(error, "code", "native_read"))
+                        errors.append("原生轮次正文分页读取失败：" + str(error))
+                        continue
+                flags = coverage_flags(turn, ignore_command_previews=True)
                 if flags["partial"]:
                     pending.append(turn)
                     pending_detail(turn, reason_code="truncated", reason="轮次正文截断或未完整加载，尚未登记")

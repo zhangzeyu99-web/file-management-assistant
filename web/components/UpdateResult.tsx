@@ -17,6 +17,7 @@ export default function UpdateResult({ job, jobs, notes, historical = [], unavai
   const noteLinks = (items: readonly UpdateNote[]) => items.map((note, index) => note.id
     ? <button className="note-link" key={note.id} onClick={() => onOpenNote(note.id)}><span>{note.title || "查看原记录"}</span><ArrowRight size={16} /></button>
     : <p key={`${note.title}-${index}`}>{note.title}</p>);
+  const problems = view.pending.map((item, index) => <div key={index}>{item.issue ? <><h4>{item.source}</h4><RecoveryNotice error={item.issue} context="整理来源" onAdd={onAdd} compact /></> : <><div><strong>{item.source}</strong>：{item.reason}</div>{item.action && <div className="muted">{item.action}</div>}</>}</div>);
   const history = <>
     {historical.length > 0 && <details className="scope-details"><summary>已归档或合并 · {historical.length} 条</summary>{noteLinks(historical)}</details>}
     {unavailable > 0 && <details className="scope-details"><summary>未定位记录 · {unavailable} 条</summary><p className="muted">这些旧成果尚未定位到当前笔记，原处理记录仍保留。</p></details>}
@@ -34,11 +35,14 @@ export default function UpdateResult({ job, jobs, notes, historical = [], unavai
     </div>;
   }
   return <div className="update-result">{(view.active || (!view.pending.length && (!view.notes.length || job.status !== "completed"))) && <p role="status">{view.summary}</p>}
+    {problems.length > 0 && <section className="written-notes pending-items">
+      <h3>待补 · {problems.length} 项</h3>{problems.slice(0, 3)}
+      {problems.length > 3 && <details><summary>查看其余 {problems.length - 3} 项</summary>{problems.slice(3)}</details>}
+    </section>}
+    {view.canRetry && <><div className="result-actions"><button className="primary-button" onClick={() => onRetry(job)}><RefreshCw size={16} />{view.retryLabel}</button></div><p className="muted">{view.retryHint}</p></>}
     {view.notes.length > 0 && <section className="written-notes"><h3>已完成</h3>{noteLinks(view.notes.slice(0, 5))}
       {view.notes.length > 5 && <details><summary>查看全部 {view.notes.length} 篇成果</summary>{noteLinks(view.notes.slice(5))}</details>}
     </section>}
-    {view.pending.length > 0 && <section className="written-notes"><h3>待补 · {view.pending.length} 项</h3>{view.pending.map((item, index) => <div key={index}>{item.issue ? <><h4>{item.source}</h4><RecoveryNotice error={item.issue} context="整理来源" onAdd={onAdd} compact /></> : <><div><strong>{item.source}</strong>：{item.reason}</div>{item.action && <div className="muted">{item.action}</div>}</>}</div>)}</section>}
-    {view.canRetry && <><div className="result-actions"><button className="primary-button" onClick={() => onRetry(job)}><RefreshCw size={16} />{view.retryLabel}</button></div><p className="muted">{view.retryHint}</p></>}
     {view.registrationCount > 0 && <details className="scope-details"><summary>已跳过总结 · {view.registrationCount} 项</summary><p className="muted">已按规则登记，不生成知识笔记。</p><ul>{view.registrations.map(group => <li key={group.label}>{group.label} · {group.count} 项</li>)}</ul></details>}
     {view.coverage.length > 0 && <details className="scope-details"><summary>覆盖范围</summary><ul>{view.coverage.map(item => <li key={item}>{item}</li>)}</ul></details>}
     {history}

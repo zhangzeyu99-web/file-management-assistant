@@ -459,6 +459,53 @@ TopData已形成8项技术修复清单，仍未实施。
         selected = [item["id"] for item in full["items"]]
         self.assertEqual(selected, [item["id"] for item in library.context_sources(selected)["items"]])
 
+    def test_recent_queries_scope_new_projects_and_count_notes_not_matching_paragraphs(self):
+        def add(name, project, day, title, text):
+            self.write(f"10 项目/{project}/{name}.md",
+                       f"---\nproject: {project}\ndate: 2026-09-{day}\n---\n# {title}\n\n{text}\n")
+
+        add("a", "星河笔记", "02", "图鉴校正", "决定先分组再交付，确认完成名单校验。")
+        add("b", "星河笔记", "08", "战绩复核", "修复了重复记录。\n\n复核后可重新导出。")
+        add("c", "星河笔记", "09", "战绩复核", "修复了重复记录。\n\n复核后可重新导出。")
+        add("d", "星河笔记", "10", "阵容复核", "修复了重复记录。\n\n阵容单独维护。")
+        add("e", "视频知识库", "11", "播客目录", "最近更新了索引，星河笔记可参考。")
+        add("f", "本地化", "12", "审校范围", "新增语种的校对记录。")
+        add("g", "其他项目", "13", "运行报告", "最近更新了检查时间。")
+        library = self.library()
+        for query in ("星河笔记最近更新了什么？", "最近的星河笔记", "星河笔记最新进展"):
+            with self.subTest(query=query):
+                result = library.search(query, 2)
+                self.assertEqual(3, result["total"])
+                self.assertEqual(["阵容复核", "战绩复核"], [item["title"] for item in result["items"]])
+                self.assertEqual("2026-09-09", result["items"][1]["source_date"])
+                self.assertEqual(1, len(result["items"][1]["other_sources"]))
+        self.assertEqual("图鉴校正", library.search("星河笔记 图鉴")["items"][0]["title"])
+        self.assertEqual("审校范围", library.search("最近更新了什么")["items"][0]["title"])
+        self.assertEqual("审校范围", library.search("本地化最近有什么进展")["items"][0]["title"])
+        self.assertEqual(1, library.search("视频知识库")["total"])
+        self.assertEqual(0, library.search("星河笔记最近 ZXQ739 更新")["total"])
+        self.assertEqual(0, library.search("星河笔记最近播客")["total"])
+
+    def test_explicit_title_and_named_tool_remain_searchable_in_subsections(self):
+        self.write("a.md", "---\ntitle: 晨报校对\n---\n## 交付\nStarBird 日报保留原始顺序。\n")
+        self.write("b.md", "## 后台\n日报按地区分组，保留原始顺序。\n")
+        library = self.library()
+        self.assertEqual("晨报校对", library.search("晨报校对")["items"][0]["note_title"])
+        self.assertEqual(1, library.search("StarBird日报")["total"])
+
+    def test_attached_number_in_a_note_title_distinguishes_related_projects(self):
+        for edition in (2, 3, 20):
+            self.write(f"{edition}.md", f"# 星海{edition}新版本\n\n越语缓存只复用已验收的译文。\n")
+        self.write("其他.md", "# 另一项目\n\n越语缓存不要照搬星海2的设置。\n")
+        library = self.library()
+        self.assertEqual(["星海2新版本"], [i["note_title"] for i in library.search("星海2越语缓存")["items"]])
+        self.assertEqual(0, library.search("星海9越语缓存")["total"])
+
+    def test_recent_project_family_ignores_a_passing_reference(self):
+        self.write("合服.md", "# 热血合服排单\n\n优先核对候选名单。\n")
+        self.write("外观.md", "# 外观返场\n\n另查合服记录，外观只按地区筛选。\n")
+        self.assertEqual(["热血合服排单"], [i["note_title"] for i in self.library().search("最近的合服记录")["items"]])
+
     def test_long_note_keeps_middle_and_end_decisions_and_markdown(self):
         body = "# 火星项目\n\n首要目标：保护原数据。\n\n" + ("背景资料。\n\n" * 2000)
         body += "中段决定：不得删除空行。\n\n" + ("其他资料。\n\n" * 2000)

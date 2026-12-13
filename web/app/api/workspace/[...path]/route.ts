@@ -1,11 +1,19 @@
 import { env } from "cloudflare:workers";
-import { searchSnapshot } from "../../../../lib/search";
+import { searchSnapshot, type SearchSnapshot } from "../../../../lib/search";
 import { resolveWikiNote } from "../../../../lib/knowledge";
-import { migrationCloudRoute, MIGRATION_CLOUD_LIMIT } from "../../../../lib/migration-cloud";
+import { migrationCloudRoute, MIGRATION_CLOUD_LIMIT, type MigrationJob } from "../../../../lib/migration-cloud";
 import { userIssue } from "../../../../lib/user-errors";
 
 export const dynamic = "force-dynamic";
-type Job = Record<string, any>;
+type Job = MigrationJob & {
+  id: string; input: string; result: string | null; lease_until: number;
+};
+type Snapshot = SearchSnapshot & {
+  overview: { projects: unknown[]; recent: unknown[]; note_count: number; note_aliases?: Record<string, string> };
+  projects: { id: string; title: string; source_ids?: string[] }[];
+  note_aliases?: Record<string, string>;
+  generated_at?: string;
+};
 const json = (body: unknown, status = 200) => {
   if (status >= 400) {
     const issue = userIssue(body, {status,context:"网站请求"});
@@ -18,10 +26,10 @@ const terminal = new Set(["completed", "partial", "failed", "cancelled"]);
 function unpack(row: Job) {
   return {...row, input: JSON.parse(row.input || "{}"), result: row.result ? JSON.parse(row.result) : null};
 }
-async function snapshot() {
+async function snapshot(): Promise<Snapshot> {
   const current=await state("snapshot");
   const object = await bindings().BUCKET.get(current?.object_key||"snapshot/current.json");
-  return object ? await object.json<any>() : {overview:{projects:[],recent:[],note_count:0},projects:[],notes:[],sources:[]};
+  return object ? await object.json<Snapshot>() : {overview:{projects:[],recent:[],note_count:0},projects:[],notes:[],sources:[]};
 }
 async function state(key: string) {
   const row = await bindings().DB.prepare("SELECT value FROM workspace_state WHERE key=?").bind(key).first<{value:string}>();
@@ -36,7 +44,7 @@ async function publishMigration(key: string,value: unknown,expected: unknown,job
   ).bind(key,JSON.stringify(value),jobId,owner,Date.now(),key,expected===null?null:JSON.stringify(expected)).first();
   return !!changed;
 }
-async function createJob(kind: string,input: any,id?: string) {
+async function createJob(kind: string,input: unknown,id?: string) {
   const db=bindings().DB, now=Date.now(), activeKey=["update","migration_export"].includes(kind) ? kind : null;
   if(activeKey) {
     const active = await db.prepare("SELECT * FROM jobs WHERE active_key=?").bind(activeKey).first<Job>();
@@ -102,12 +110,12 @@ async function handler(req:Request) {
     if(path==="projects") return json({items:(await snapshot()).projects});
     if(path.startsWith("projects/")) {
       const s=await snapshot(),id=decodeURIComponent(path.slice(9));
-      const project=s.projects.find((p:any)=>p.id===id);
+      const project=s.projects.find((p)=>p.id===id);
       if(!project)return json({error:"未找到项目"},404);
-      const byId=new Map(s.sources.map((item:any)=>[item.id,item]));
+      const byId=new Map(s.sources.map((item)=>[item.id,item]));
       const items=Array.isArray(project.source_ids)
         ? project.source_ids.map((sourceId:string)=>byId.get(sourceId)).filter(Boolean)
-        : s.sources.filter((item:any)=>item.project===project.title);
+        : s.sources.filter((item)=>item.project===project.title);
       return json({...project,items});
     }
     if(path==="search") {
@@ -121,9 +129,9 @@ async function handler(req:Request) {
     }
     if(path.startsWith("notes/")) {
       const s=await snapshot(),id=decodeURIComponent(path.slice(6));
-      const source=s.sources.find((i:any)=>i.id===id);
+      const source=s.sources.find((i)=>i.id===id);
       const noteId=source?.note_id||(!id.includes(":")&&s.note_aliases?.[id])||id;
-      const note=s.notes.find((i:any)=>i.id===noteId);
+      const note=s.notes.find((i)=>i.id===noteId);
       return note?json({...note,focus:source}):json({error:"未找到笔记，请检查最新同步结果"},404);
     }
     if(path==="jobs"&&req.method==="GET") {
@@ -131,14 +139,14 @@ async function handler(req:Request) {
       return json({items:rows.results.map(unpack)});
     }
     if(path==="jobs"&&req.method==="POST") {
-      const data=await req.json() as any;
+      const data=await req.json() as {kind: string; input?: unknown; request_id?: string};
       if(!["update","update_preview","answer","context","ingest","migration_export"].includes(data.kind))return json({error:"不支持的操作"},400);
       if(data.kind==="migration_export" && data.request_id && !/^[a-zA-Z0-9-]{10,80}$/.test(data.request_id))return json({error:"请求标识无效"},400);
       if(JSON.stringify(data).length>180000)return json({error:"文字过长，请通过文件上传"},413);
       return json(await createJob(data.kind,data.input||{},data.request_id),202);
     }
     if(path==="upload"&&req.method==="POST") {
-      const data=await req.json() as any;
+      const data=await req.json() as {filename: string; content: string; request_id?: string};
       if(!data.filename||typeof data.content!=="string"||data.content.length>16*1024*1024)return json({error:"请选择不超过 12 MB 的文件"},400);
       const bytes=Uint8Array.from(atob(data.content),(c)=>c.charCodeAt(0));
       const id=typeof data.request_id==="string"?data.request_id:crypto.randomUUID();
@@ -168,19 +176,21 @@ async function handler(req:Request) {
       return json(unpack(row));
     }
     if(path==="agent/heartbeat"&&req.method==="POST") {
-      const data=await req.json() as any;
+      const data=await req.json() as {device?: string; capabilities?: unknown};
       await setState("heartbeat",{at:Date.now(),device:data.device||"本机",capabilities:data.capabilities||{}});
       return json({ok:true});
     }
     if(path==="agent/claim"&&req.method==="POST") {
-      const {owner}=await req.json() as any;
+      const {owner}=await req.json() as {owner: unknown};
       if(typeof owner!=="string"||owner.length>100)return json({error:"执行器标识无效"},400);
       const now=Date.now();
       const row=await b.DB.prepare("UPDATE jobs SET status='running',stage='本机已领取',owner=?,lease_until=?,updated_at=? WHERE id=(SELECT id FROM jobs WHERE status='queued' OR (status='running' AND lease_until<?) ORDER BY created_at LIMIT 1) RETURNING *").bind(owner,now+120000,now,now).first<Job>();
       return json({job:row?unpack(row):null});
     }
     if(path.startsWith("agent/jobs/")&&req.method==="POST") {
-      const id=path.slice(11), data=await req.json() as any;
+      const id=path.slice(11), data=await req.json() as {
+        owner: string; status: string; result?: unknown; stage?: string; error?: string | null;
+      };
       const row=await b.DB.prepare("SELECT * FROM jobs WHERE id=?").bind(id).first<Job>();
       if(!row||row.owner!==data.owner||row.status!=="running"||row.lease_until<Date.now())return json({error:"任务租约已失效或任务已取消"},409);
       const status=["running","completed","partial","failed"].includes(data.status)?data.status:"running";
@@ -193,7 +203,7 @@ async function handler(req:Request) {
       return json({ok:true});
     }
     if(path==="agent/snapshot"&&req.method==="POST") {
-      const data=await req.json() as any;
+      const data=await req.json() as Snapshot & {generated_at: string};
       if(!Array.isArray(data.notes)||!Array.isArray(data.sources)||!data.overview)return json({error:"知识快照格式无效"},400);
       const sourceAt=Date.parse(data.generated_at);
       if(!Number.isFinite(sourceAt))return json({error:"知识副本时间无效"},400);

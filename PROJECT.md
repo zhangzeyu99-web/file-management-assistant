@@ -1,6 +1,6 @@
 # 项目维护
 
-当前版本 v0.5.3，唯一源码主线为 `main`。程序、个人知识库、运行数据和线上部署分别保存；GitHub 发布不自动部署私人站点。
+当前版本 v0.6.0，唯一源码主线为 `main`。程序、个人知识库、运行数据和线上部署分别保存。GitHub 发布不自动部署私人站点。
 
 ## 当前入口
 
@@ -24,11 +24,11 @@
 
 ## 已知边界
 
-- 官方 Codex 原生接口有超长线程和活跃列表窗口限制；读取不完整保留未完成。[Issue #1](https://github.com/zhangzeyu99-web/file-management-assistant/issues/1) 跟踪真实能力变化，不能因改文档而关闭。
+- 执行器连接 Codex 桌面时检查官方工具提供的参数。支持历史分页时分别翻完活跃与归档目录，仅续读入选轮次的正文分段。旧版上限、缺页和身份不一致仍保留待补，见 [Issue #1](https://github.com/zhangzeyu99-web/file-management-assistant/issues/1)。
 - 线上 AI 与本地资料更新依赖在线本机执行器及自己的授权；DPAPI 密文不能跨机复用。
 - 飞书是可选的新入口元数据来源；音视频、图片、工作簿及 CSV 表格数据的正文需专项处理。
-- 检索是段落、关键词、别名与问题意图排序，没有向量检索或自行联网补答案。
-- 问答复用本机 Codex CLI 默认模型与低推理设置；历史任务未保存实际模型型号。[Issue #3](https://github.com/zhangzeyu99-web/file-management-assistant/issues/3) 跟踪明确配置与逐次执行身份记录。
+- 本机与线上检索分别由 `engine/library.py` 和 `web/lib/search.ts` 实现。改动项目范围、关键词或日期排序时，用相同样本核对两端的结果和来源。检索不使用向量库，也不联网补充资料。
+- 问答复用本机 Codex CLI，默认型号可通过私有配置 `codex_model` 指定。新问答区分请求型号与实际回报，历史任务不补填。[Issue #3](https://github.com/zhangzeyu99-web/file-management-assistant/issues/3) 跟踪尚未返回实际型号的调用。
 - 实体新机安装、登录和其他操作系统的完整执行仍须分别验证，隔离目录恢复不能冒充已验证第二台机器。
 
 ## 回退

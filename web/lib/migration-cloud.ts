@@ -8,10 +8,11 @@ type Manifest = {
   job_id: string; owner: string; filename: string; size: number; parts: number;
   prefix: string; complete: boolean; expires_at: number;
 };
+export type MigrationJob = { kind: string; status: string; owner: string | null; lease_until: number | null };
 type Services = {
   bucket: R2Bucket;
-  getJob: (id: string) => Promise<Record<string, any> | null>;
-  getState: (key: string) => Promise<any>;
+  getJob: (id: string) => Promise<MigrationJob | null>;
+  getState: (key: string) => Promise<unknown>;
   publishState: (key: string, value: unknown, expected: unknown, jobId: string, owner: string) => Promise<boolean>;
 };
 const json = (body: unknown, status = 200) => {
@@ -23,9 +24,9 @@ const json = (body: unknown, status = 200) => {
 };
 const partKey = (m: Manifest, index: number) => `${m.prefix}/${index}`;
 const partSize = (m: Manifest, index: number) => Math.min(MIGRATION_CHUNK_SIZE, m.size - index * MIGRATION_CHUNK_SIZE);
-const validLease = (job: Record<string, any> | null, owner: unknown) =>
+const validLease = (job: MigrationJob | null, owner: unknown) =>
   job?.kind === "migration_export" && job.status === "running" &&
-  typeof owner === "string" && !!owner && job.owner === owner && job.lease_until >= Date.now();
+  typeof owner === "string" && !!owner && job.owner === owner && (job.lease_until ?? 0) >= Date.now();
 
 export async function migrationCloudRoute(req: Request, path: string, s: Services): Promise<Response | null> {
   const url = new URL(req.url);
@@ -74,7 +75,7 @@ export async function migrationCloudRoute(req: Request, path: string, s: Service
   if (req.method !== "POST") return json({error: "不支持的请求方式"}, 405);
 
   if (path === "agent/migration/start") {
-    const data = await req.json() as any;
+    const data = await req.json() as Pick<Manifest, "job_id" | "owner" | "size" | "parts">;
     if (!ID.test(data.job_id || "") || !Number.isSafeInteger(data.size) || data.size <= 0 ||
         data.size > MIGRATION_CLOUD_LIMIT || data.parts !== Math.ceil(data.size / MIGRATION_CHUNK_SIZE)) {
       return json({error: "线上迁移包须不超过 128 MB，且分片信息完整"}, 400);
@@ -141,7 +142,7 @@ export async function migrationCloudRoute(req: Request, path: string, s: Service
     return json({ok: true, part, received: size});
   }
   if (path === "agent/migration/complete") {
-    const data = await req.json() as any;
+    const data = await req.json() as Pick<Manifest, "job_id" | "owner">;
     if (!ID.test(data.job_id || "")) return json({error: "迁移包标识无效"}, 400);
     if (!validLease(await s.getJob(data.job_id), data.owner)) return json({error: "任务租约已失效或任务已取消"}, 409);
     const m = await s.getState(`migration:${data.job_id}`) as Manifest | null;

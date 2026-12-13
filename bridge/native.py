@@ -155,7 +155,7 @@ def decode_tool_result(result: dict[str, Any]) -> dict[str, Any]:
 
 
 class NativeCodexBridge:
-    """Only the three public, read-only desktop history tools are exposed.
+    """Only the public, read-only desktop history tools are exposed.
 
     The desktop pipe and caller thread are connection context, not credentials.
     No history database, rollout JSONL, or private app API is accessed.
@@ -186,8 +186,16 @@ class NativeCodexBridge:
             })
             self.rpc.notify("notifications/initialized")
             schema = self.rpc.request("tools/list", {})
-            available = {item["name"] for item in schema.get("tools", [])}
-            if not READ_TOOLS.issubset(available):
+            tools = {item["name"]: item.get("inputSchema", {}).get("properties", {})
+                     for item in schema.get("tools", [])}
+            listing = tools.get("list_threads", {})
+            self.supports_history = (
+                {"mode", "archived", "cursor", "source"}.issubset(listing)
+                and "history" in listing["mode"].get("enum", ["history"])
+            )
+            self.supports_item_cursor = {"itemCursor", "itemLimit"}.issubset(tools.get("read_thread", {}))
+            if not ({"list_threads", "read_thread"}.issubset(tools)
+                    and (self.supports_history or "list_archived_threads" in tools)):
                 raise BridgeError("native_incompatible", "已安装的原生工具缺少所需的只读接口。")
         except BaseException:
             self.close()
@@ -203,11 +211,17 @@ class NativeCodexBridge:
                 "openai/toolCallId": "obsidian-read-" + str(uuid.uuid4()),
             },
         }))
-        expected = ("turns",) if name == "read_thread" else ("threads",)
-        if not all(isinstance(result.get(key), list) for key in expected):
+        if name == "read_thread" and "itemCursor" in arguments:
+            if not isinstance(result.get("items"), list) or "nextItemCursor" not in result:
+                raise BridgeError("protocol_error", "原生轮次分段返回缺少正文或分页标识。")
+            return result
+        expected = "turns" if name == "read_thread" else "threads"
+        if not isinstance(result.get(expected), list):
             raise BridgeError("protocol_error", "原生工具返回缺少预期数据；不能视为无新增。")
         if name == "read_thread" and not all(isinstance(result.get(key), dict) for key in ("thread", "page")):
             raise BridgeError("protocol_error", "原生轮次返回缺少分页或线程元数据。")
+        if name == "read_thread" and result["thread"].get("id") != arguments["threadId"]:
+            raise BridgeError("protocol_error", "原生返回的线程与请求不一致。")
         return result
 
     def list_threads(self, limit: int = 50) -> dict[str, Any]:
@@ -218,13 +232,22 @@ class NativeCodexBridge:
     def list_archived_threads(
         self, *, limit: int = 50, cursor: str | None = None, host_id: str | None = None,
     ) -> dict[str, Any]:
+        return self.list_history(archived=True, limit=limit, cursor=cursor, host_id=host_id)
+
+    def list_history(
+        self, *, archived: bool, limit: int = 50, cursor: str | None = None, host_id: str | None = None,
+    ) -> dict[str, Any]:
         if not 1 <= limit <= 50:
-            raise BridgeError("invalid_input", "归档线程页大小应为 1 到 50。")
+            raise BridgeError("invalid_input", "历史线程页大小应为 1 到 50。")
         args: dict[str, Any] = {"source": "codex", "limit": limit}
         if cursor:
             args["cursor"] = cursor
         if host_id:
             args["hostId"] = host_id
+        if self.supports_history:
+            return self.call("list_threads", {**args, "mode": "history", "archived": archived})
+        if not archived:
+            raise BridgeError("native_incompatible", "当前桌面版本不支持活跃对话分页。")
         return self.call("list_archived_threads", args)
 
     def read_thread(
@@ -244,6 +267,35 @@ class NativeCodexBridge:
         if host_id:
             args["hostId"] = host_id
         return self.call("read_thread", args)
+
+    def complete_turn_items(self, thread_id: str, turn: dict[str, Any], *,
+                            host_id: str | None = None, on_page=None) -> dict[str, Any]:
+        """Fetch older item chunks of a selected turn, preserving chronological order."""
+        cursor = turn.get("nextItemCursor")
+        if cursor is None:
+            return turn
+        if not self.supports_item_cursor or not turn.get("id") or not isinstance(turn.get("items"), list):
+            raise BridgeError("native_incompatible", "当前接口无法续读轮次正文。")
+        args = {"threadId": thread_id, "includeOutputs": False, "itemLimit": 100,
+                "maxOutputCharsPerItem": 20000}
+        if host_id:
+            args["hostId"] = host_id
+        chunks, seen = [turn["items"]], set()
+        while cursor is not None:
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise BridgeError("protocol_error", "轮次正文分页游标无效或重复。")
+            seen.add(cursor)
+            if on_page:
+                on_page()
+            part = self.call("read_thread", {**args, "itemCursor": cursor})
+            if part.get("threadId") != thread_id or part.get("turnId") != turn["id"]:
+                raise BridgeError("protocol_error", "分段正文与请求的对话或轮次不一致。")
+            envelope = {key: value for key, value in part.items() if key not in {"items", "nextItemCursor"}}
+            if not part["items"] or coverage_flags(envelope)["partial"]:
+                raise BridgeError("protocol_error", "分段正文为空或不完整。")
+            chunks.append(part["items"])
+            cursor = part["nextItemCursor"]
+        return {**turn, "nextItemCursor": None, "items": [item for chunk in reversed(chunks) for item in chunk]}
 
     def close(self) -> None:
         self.rpc.close()
@@ -266,17 +318,24 @@ def redact_credentials(text: str) -> str:
     return text
 
 
-def coverage_flags(page_or_turn: dict[str, Any]) -> dict[str, Any]:
+def coverage_flags(page_or_turn: dict[str, Any], *, ignore_command_previews: bool = False) -> dict[str, Any]:
     """Report explicit truncation separately from normal older-page availability."""
     reasons: list[str] = []
     def walk(value: Any, path: str) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
+                # Conversation summaries never consume the command preview.
+                # Keep output, message, page and unresolved cursor checks strict.
+                if (ignore_command_previews and value.get("type") == "commandExecution"
+                        and key in {"command", "commandTruncated"}):
+                    continue
                 location = f"{path}.{key}" if path else key
                 name = key.lower()
                 if ("truncat" in name and item not in (None, False, 0, "", [])) or (
                     name in {"coverage", "status"} and isinstance(item, str) and "partial" in item.lower()
                 ):
+                    reasons.append(location)
+                elif name == "nextitemcursor" and item is not None:
                     reasons.append(location)
                 elif name == "itemsview" and isinstance(item, str) and item in {"summary", "notLoaded"}:
                     reasons.append(location)
@@ -338,4 +397,4 @@ def turn_evidence(turn: dict[str, Any], *, include_tool_results: bool = False) -
         items.append(clean)
     return {**{key: turn.get(key) for key in ("id", "status", "startedAt", "completedAt")},
             "error": {"present": True} if turn.get("error") else None,
-            "items": items, "coverage": coverage_flags(turn)}
+            "items": items, "coverage": coverage_flags(turn, ignore_command_previews=not include_tool_results)}

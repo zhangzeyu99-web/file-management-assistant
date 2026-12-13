@@ -22,6 +22,41 @@ def success_output(text: str = "测试总结") -> str:
 
 
 class NativeContractTests(unittest.TestCase):
+    def connected_native(self, listing, *, legacy=False):
+        tools = [{"name": "list_threads", "inputSchema": {"properties": listing}},
+                 {"name": "read_thread", "inputSchema": {"properties": {"itemCursor": {}, "itemLimit": {}}}}]
+        if legacy:
+            tools.append({"name": "list_archived_threads"})
+        with patch("bridge.native.node_command", return_value="node"), patch("bridge.native.StdioRpc") as rpc:
+            rpc.return_value.request.side_effect = [{}, {"tools": tools}]
+            bridge = NativeCodexBridge(pipe_path="test", caller_thread_id="test", server_path="test")
+        bridge.rpc.request.reset_mock(side_effect=True)
+        bridge.rpc.request.return_value = {"structuredContent": {"threads": [], "nextCursor": None}}
+        return bridge
+
+    def test_current_history_api_does_not_require_removed_archive_tool(self):
+        native = self.connected_native({"mode": {"enum": ["recent", "history"]}, "cursor": {},
+                                        "source": {}, "archived": {}})
+        self.assertTrue(native.supports_history)
+        self.assertTrue(native.supports_item_cursor)
+        native.list_history(archived=False, host_id="host", cursor="next")
+        native.list_archived_threads(limit=1)
+        active, archived = [call.args[1] for call in native.rpc.request.call_args_list]
+        self.assertEqual([active["name"], archived["name"]], ["list_threads", "list_threads"])
+        self.assertEqual(active["arguments"], {"mode": "history", "source": "codex", "archived": False,
+                                               "limit": 50, "hostId": "host", "cursor": "next"})
+        self.assertEqual(archived["arguments"], {"mode": "history", "source": "codex",
+                                                 "archived": True, "limit": 1})
+
+    def test_legacy_archive_api_and_unsupported_schema(self):
+        native = self.connected_native({"limit": {}}, legacy=True)
+        self.assertFalse(native.supports_history)
+        native.list_archived_threads()
+        self.assertEqual(native.rpc.request.call_args.args[1]["name"], "list_archived_threads")
+        with self.assertRaises(BridgeError) as error:
+            self.connected_native({"limit": {}})
+        self.assertEqual(error.exception.code, "native_incompatible")
+
     def test_missing_desktop_context_is_not_empty_success(self):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(BridgeError) as error:
@@ -81,6 +116,7 @@ class NativeContractTests(unittest.TestCase):
 
     def test_explicit_truncation_is_partial_but_normal_pagination_is_not(self):
         self.assertFalse(coverage_flags({"page": {"hasMore": True, "nextCursor": "cursor"}})["partial"])
+        self.assertTrue(coverage_flags({"nextItemCursor": "older-items"})["partial"])
         result = coverage_flags({"turns": [{"items": [{"outputTruncated": True}]}]})
         self.assertTrue(result["partial"])
         self.assertEqual(result["reasons"], ["turns[0].items[0].outputTruncated"])
@@ -128,9 +164,8 @@ class ModelContractTests(unittest.TestCase):
 
     def test_generate_returns_text_and_is_ephemeral_readonly_with_no_desktop_pipe(self):
         fake = subprocess.CompletedProcess([], 0, success_output(), "not returned")
-        model = CodexModel.__new__(CodexModel)
-        model.command = ["codex.exe"]
-        model.cwd = str(Path(__file__).parent)
+        with patch("bridge.model.cli_command", return_value=["codex.exe"]):
+            model = CodexModel()
         phases = []
         with patch.dict(os.environ, {"CODEX_APP_TOOLS_PIPE_PATH": "private-pipe", "CODEX_THREAD_ID": "caller"}):
             with patch("bridge.model.subprocess.run", return_value=fake) as run:
@@ -141,6 +176,7 @@ class ModelContractTests(unittest.TestCase):
         self.assertIn("--ephemeral", args[0])
         self.assertIn("read-only", args[0])
         self.assertIn("--ignore-user-config", args[0])
+        self.assertNotIn("--model", args[0])
         self.assertIn('model_reasoning_effort="low"', args[0])
         self.assertFalse(any("service_tier" in item for item in args[0]))
         self.assertIn("shell_tool", args[0])
@@ -148,9 +184,25 @@ class ModelContractTests(unittest.TestCase):
         self.assertNotIn("CODEX_THREAD_ID", kwargs["env"])
         self.assertEqual(phases, [{"phase": "model_started"}, {"phase": "model_completed"}])
 
+    def test_model_selection_is_not_evidence_of_the_serving_model(self):
+        fake = subprocess.CompletedProcess([], 0, success_output("model: gpt-9-fake"), "model: gpt-9-fake")
+        with patch("bridge.model.cli_command", return_value=["codex.exe"]), \
+                patch("bridge.model.subprocess.run", return_value=fake) as run:
+            model = CodexModel(requested_model="gpt-5.5")
+            identity = model.generate_result("仅测试")["model"]
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("--model") + 1], "gpt-5.5")
+        self.assertEqual(identity, {"provider": "codex-cli", "requested": "gpt-5.5",
+                                    "reported": None, "reasoning_effort": "low"})
+        for invalid in ("--help", "private/path", "sk-test", ["gpt-5.5"]):
+            with self.subTest(invalid=invalid), self.assertRaises(BridgeError):
+                CodexModel(requested_model=invalid)
+        bad_event = success_output().replace('"turn.completed"', '"turn.completed", "model": "private/path"')
+        self.assertIsNone(parse_model_events(bad_event)["model"]["reported"])
+
     def test_timeout_cannot_return_success(self):
-        model = CodexModel.__new__(CodexModel)
-        model.command, model.cwd = ["codex.exe"], "."
+        with patch("bridge.model.cli_command", return_value=["codex.exe"]):
+            model = CodexModel()
         with patch("bridge.model.subprocess.run", side_effect=subprocess.TimeoutExpired("codex", 1)):
             with self.assertRaises(BridgeError) as error:
                 model.generate("test", timeout=1)

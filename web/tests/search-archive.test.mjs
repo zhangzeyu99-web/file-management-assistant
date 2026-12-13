@@ -32,6 +32,64 @@ test("older snapshots without archive flags remain searchable", () => {
   assert.deepEqual(result.items.map(item => item.id), ["old-format"]);
 });
 
+test("recent questions use project metadata and dates, comparing complete topics instead of their shared lead", () => {
+  const notes=[],sources=[];
+  function add(id, project, day, title, text, maintenance=false) {
+    const date="2026-09-"+day;
+    const markdown=["---","project: "+project,"date: "+date,"---","# "+title,"",text].join("\n");
+    notes.push({id,title,relative:"10 项目/"+project+"/"+id+".md",markdown,source_date:date,maintenance});
+    for(const [index,paragraph] of text.split("\n\n").entries()) {
+      sources.push(source(id+index,{note_id:id,title,note_title:title,section:title,text:paragraph,
+        topic_names:[],heading_projects:[],project,project_origin:"explicit",source_date:date,maintenance,
+        scope_projects:["本地化","视频知识库"].includes(project)?[project]:[],scorehint:id==="a"?35:0}));
+    }
+  }
+  add("a","星河笔记","02","图鉴校正","决定先分组再交付，确认完成名单校验。");
+  add("b","星河笔记","08","战绩复核","修复了重复记录。\n\n复核后可重新导出。");
+  add("c","星河笔记","09","战绩复核","修复了重复记录。\n\n复核后可重新导出。");
+  add("d","星河笔记","10","阵容复核","修复了重复记录。\n\n阵容单独维护。");
+  add("e","视频知识库","11","播客目录","最近更新了索引，星河笔记可参考。");
+  add("f","本地化","12","审校范围","新增语种的校对记录。");
+  add("g","其他项目","13","运行报告","最近更新了检查时间。",true);
+  const snapshot={notes,sources};
+  for (const query of ["星河笔记最近更新了什么？","最近的星河笔记","星河笔记最新进展"]) {
+    const result=searchSnapshot(snapshot,query,2);
+    assert.equal(result.total,3);
+    assert.deepEqual(result.items.map(item=>item.id),["d","c"]);
+    assert.deepEqual(result.items[1].other_sources.map(item=>item.id),["b"]);
+  }
+  assert.equal(searchSnapshot(snapshot,"星河笔记 图鉴").items[0].id,"a");
+  assert.equal(searchSnapshot(snapshot,"最近更新了什么").items[0].id,"f");
+  assert.equal(searchSnapshot(snapshot,"本地化最近有什么进展").items[0].id,"f");
+  assert.equal(searchSnapshot(snapshot,"视频知识库").total,1);
+  assert.equal(searchSnapshot(snapshot,"星河笔记最近 ZXQ739 更新").total,0);
+  assert.equal(searchSnapshot(snapshot,"星河笔记最近播客").total,0);
+});
+
+test("a title outside the selected section and an explicit tool name both constrain search", () => {
+  const sources=[
+    source("a",{note_title:"晨报校对",section:"交付",text:"StarBird 日报保留原始顺序。"}),
+    source("b",{note_title:"后台汇总",section:"后台",text:"日报按地区分组，保留原始顺序。"}),
+  ];
+  for(const query of ["晨报校对","StarBird日报"]) {
+    assert.deepEqual(searchSnapshot({sources},query).items.map(item=>item.id),["a"]);
+  }
+});
+
+test("a digit attached to a numbered subject stays part of the query", () => {
+  const sources=["2","3","20"].map(edition=>source(edition,{
+    note_title:"星海"+edition+"新版本",section:"星海"+edition+"新版本",text:"越语缓存只复用已验收的译文。",
+  }));
+  sources.push(source("other",{section:"另一项目",text:"越语缓存不要照搬星海2的设置。"}));
+  assert.deepEqual(searchSnapshot({sources},"星海2越语缓存").items.map(item=>item.id),["2"]);
+  assert.equal(searchSnapshot({sources},"星海9越语缓存").total,0);
+});
+
+test("recent project-family queries ignore incidental references", () => {
+  const sources=[source("order"),source("other",{section:"外观返场",text:"另查合服记录，外观只按地区筛选。"})];
+  assert.deepEqual(searchSnapshot({sources},"最近的合服记录").items.map(item=>item.id),["order"]);
+});
+
 test("link-only references do not occupy answer evidence in older snapshots", () => {
   const active = source("order", {title: "最终展示顺序", section: "TopData 日报 / 最终展示顺序",
     scope_projects: ["TopData"], text: "日报最终采用两张运营表、七列新服表，AI分析放最后。"});

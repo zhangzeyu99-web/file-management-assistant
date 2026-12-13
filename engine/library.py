@@ -73,6 +73,8 @@ QUESTION_FILLER = re.compile(
     r"具体|曾经|当时|告诉我|现在|继续|总结一下|"
     r"(?:做过|处理过|做了|做的|的吗|了吗|呢|吗|的)$"
 )
+RECENT_QUERY = re.compile(r"最近|近期|最新|近来")
+PROGRESS_WORDS = re.compile(r"更新|进度|进展|改动|变化|新增|动态|记录|做了|改了")
 # Short vocabulary equivalences, shared with web/lib/search.ts. These do not
 # supply facts or answer templates; they only align wording used in sources.
 WORD_ALIASES = (
@@ -241,6 +243,10 @@ def _canonical(text: str) -> str:
 
 def _requested_projects(query: str) -> list[str]:
     projects = _projects_in(query)
+    value = _normal(_canonical(_without_comments(query)))
+    for name in PROJECT_ALIASES:
+        if name not in projects and _normal(name) in value:
+            projects.append(name)
     if "翻译" in query and "本地化" not in projects:
         projects.append("本地化")
     return projects
@@ -271,9 +277,25 @@ def _search_text(text: str) -> str:
     return _normal(text)
 
 
-def _query_plan(query: str, passages: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    requested = _requested_projects(query)
-    intent = _canonical(query)
+def _query_plan(query: str, passages: list[dict[str, Any]]) -> dict[str, Any]:
+    intent = " ".join(_canonical(query).split())
+    recent = bool(RECENT_QUERY.search(intent))
+    # A named project takes priority over a loose alias ("术语", "播客").
+    # Otherwise a search for a project's podcast can drift to every podcast.
+    names = {p["project"] for p in passages if p.get("project_origin") in {"explicit", "folder"}
+             and p["project"] not in PROJECT_ALIASES}
+    named = ""
+    for name in sorted(names, key=lambda value: (-len(value), value)):
+        if len(_normal(name)) < 2 or name == "其他资料":
+            continue
+        label = " ".join(_canonical(name).split())
+        if label not in intent:
+            label = label.replace(" ", "")
+        if label in intent:
+            named = _search_text(name)
+            intent = intent.replace(label, " ")
+            break
+    requested = [] if named else _requested_projects(query)
     # Project names constrain scope; they are not evidence for the user's
     # specific question inside that scope.
     for project in requested:
@@ -283,8 +305,17 @@ def _query_plan(query: str, passages: Iterable[dict[str, Any]]) -> dict[str, Any
                 intent = intent.replace(_canonical(part), " ")
     if "本地化" in requested:
         intent = intent.replace("翻译", " ")
+    if recent:
+        intent = PROGRESS_WORDS.sub(" ", RECENT_QUERY.sub(" ", intent))
+        if re.fullmatch(r"(?:知识库|笔记|资料|内容|有|了|的)*", _normal(QUESTION_FILLER.sub("", intent))):
+            intent = ""
     focus, terms = _query_terms(intent)
-    rows = {p["id"]: (_search_text(p["text"]), _search_text(p["section"])) for p in passages}
+    rows = {}
+    for p in passages:
+        heading = p["section"]
+        if p["note_title"] not in heading:
+            heading = p["note_title"] + " " + heading
+        rows[p["id"]] = (_search_text(p["text"]), _search_text(heading))
     counts = {term: sum(term in text + heading for text, heading in rows.values()) for term in terms}
     # Adjacent Chinese bigrams spanning two words usually do not occur anywhere.
     # Ignore only those bridges in a run with actual vocabulary matches. An
@@ -306,10 +337,20 @@ def _query_plan(query: str, passages: Iterable[dict[str, Any]]) -> dict[str, Any
     strong = [term for term in terms if term not in SOFT_TERMS]
     maximum = max((weights[term] for term in strong), default=0)
     anchors = [term for term in strong if weights[term] >= maximum * 0.85]
-    missing_ids = [term for term in terms
-                   if term not in SOFT_TERMS and re.search(r"[a-z]", term) and not counts[term]]
+    identifiers = [term for term in strong if re.search(r"[a-z]", term)]
+    # An attached sequel number normally gets dropped as a one-character
+    # term. Bind it only for numbered subjects attested in note headings.
+    numbered = re.match(r"^([\u3400-\u9fff]{2,})[0-9]+", focus)
+    subject = ""
+    if numbered and any(re.match(numbered[1] + r"[0-9]", heading) for _, heading in rows.values()):
+        subject = numbered[0] + r"(?![0-9])"
+    elif (recent and focus and not named and not requested
+          and any(_normal(name).endswith(focus) for name in PROJECT_ALIASES)):
+        # A recent project-family query should not promote incidental mentions.
+        subject = focus
     return {"requested": requested, "focus": focus, "terms": terms, "weights": weights,
-            "anchors": anchors, "rows": rows, "missing_ids": missing_ids}
+            "anchors": anchors, "rows": rows, "identifiers": identifiers, "named": named,
+            "subject": subject, "recent": recent}
 
 
 def _blocks(lines: list[str], start_line: int) -> list[tuple[int, int, str]]:
@@ -633,16 +674,29 @@ class Library:
         plan = plan or _query_plan(query, [passage])
         focus, terms = plan["focus"], plan["terms"]
         requested_projects = plan["requested"]
-        if plan["missing_ids"] or not query.strip() or (not requested_projects and not terms):
+        if not query.strip() or not (requested_projects or terms or plan["named"] or plan["recent"]):
+            return 0
+        if plan["recent"] and (passage["maintenance"] or passage["navigation"]
+                               or SOURCE_PLACEHOLDER.search(passage["text"])):
             return 0
         if _example_for_another_subject(passage, plan):
             return 0
         text, heading = plan["rows"][passage["id"]]
         combined = heading + text
+        if plan["named"] and plan["named"] != _search_text(passage["project"]) and plan["named"] not in heading:
+            return 0
+        if any(term not in combined for term in plan["identifiers"]):
+            return 0
+        if plan["subject"] and not re.search(plan["subject"], heading + " " + _search_text(passage["project"])):
+            return 0
         if requested_projects:
             # A dedicated topic note can declare its project once in metadata
             # or its project folder; each factual paragraph need not repeat it.
             declared = passage.get("scope_projects", [])
+            if (plan["recent"] and passage.get("project_origin") in {"explicit", "folder"}
+                    and passage["project"] not in requested_projects
+                    and not set(requested_projects).intersection(declared)):
+                return 0
             if len(declared) == 1:
                 if not set(requested_projects).intersection(declared):
                     return 0
@@ -664,13 +718,15 @@ class Library:
         weight = sum(plan["weights"].values())
         matched_weight = sum(plan["weights"][term] for term in matches)
         coverage = matched_weight / weight if weight else 1
-        if terms and (plan["anchors"] or not requested_projects) and (not matches or coverage < 0.42):
+        if terms and (plan["anchors"] or not (requested_projects or plan["named"])) and (not matches or coverage < 0.42):
             return 0
         score = coverage * 85
         if focus and focus in text:
             score += 30
         if focus and focus in heading:
             score += 15
+            if plan["anchors"] and focus in _search_text(passage["note_title"]):
+                score += 50
         body_weight = sum(plan["weights"][term] for term in matches if term in text)
         score += body_weight * 6 / (1 + max(0, len(text) - 500) / 1500)
         score += min(len(CONTENT_SIGNAL.findall(passage["text"])) * 5, 35)
@@ -781,25 +837,18 @@ class Library:
                 score = self._score(passage, query, plan) if query else 0
                 if score:
                     ranked.append({**passage, "score": round(score, 2)})
-            ranked.sort(key=lambda item: (item["score"], item["source_date"] or item["modified_at"]),
-                        reverse=True)
-            # Identical active text is still kept as alternate provenance.
-            deduped: list[dict[str, Any]] = []
-            seen: dict[str, dict[str, Any]] = {}
-            for item in ranked:
-                key = _normal(item["text"])
-                if key in seen:
-                    seen[key].setdefault("other_sources", []).append({
-                        "id": item["id"], "note_id": item["note_id"], "relative": item["relative"]
-                    })
-                else:
-                    seen[key] = item
-                    deduped.append(item)
+            recent = bool(plan and plan["recent"])
+
+            def order(item: dict[str, Any]) -> tuple:
+                date = (item["source_date"] or item["modified_at"]).replace("/", "-")
+                return (date, item["score"]) if recent else (item["score"], date)
+
+            ranked.sort(key=order, reverse=True)
             # A compound question needs evidence for its different terms, not
             # six near-identical daily reports. Keep the best first result and
             # reward still-uncovered query terms for the next five positions.
-            if plan and len(plan["anchors"]) > 1 and deduped:
-                remaining, diversified = deduped[:], []
+            if plan and not recent and len(plan["anchors"]) > 1 and ranked:
+                remaining, diversified = ranked[:], []
                 covered: set[str] = set()
                 while remaining and len(diversified) < 6:
                     def priority(item: dict[str, Any]) -> float:
@@ -812,9 +861,33 @@ class Library:
                     diversified.append(item)
                     text, heading = plan["rows"][item["id"]]
                     covered.update(term for term in plan["terms"] if term in text + heading)
-                deduped = diversified + remaining
+                ranked = diversified + remaining
             if plan:
-                deduped = self._complete_short_topics(deduped)
+                ranked = self._complete_short_topics(ranked)
+                if recent:
+                    # The complete note can declare its own record date.
+                    ranked.sort(key=order, reverse=True)
+            # Compare the actual evidence, not a shared opening paragraph.
+            # Keep numbers, punctuation and the older source for verification.
+            deduped: list[dict[str, Any]] = []
+            seen: dict[tuple, dict[str, Any]] = {}
+            shown_notes = set()
+            for item in ranked:
+                if recent and item["note_id"] in shown_notes:
+                    continue
+                shown_notes.add(item["note_id"])
+                body = _without_comments(item["text"]).strip()
+                if item["kind"] == "note":
+                    body = re.sub(r"\A---\s*\n.*?\n---\s*", "", body, count=1, flags=re.S)
+                key = (item["project"], item["note_title"], body)
+                if key in seen:
+                    seen[key].setdefault("other_sources", []).append({
+                        "id": item["id"], "note_id": item["note_id"], "relative": item["relative"]
+                    })
+                else:
+                    seen[key] = item
+                    deduped.append(item)
+            if plan and not recent:
                 deduped = self._supplement_result_table(deduped, plan["requested"])
             selected = deduped if limit <= 0 else deduped[:limit]
             return copy.deepcopy({
@@ -879,6 +952,7 @@ class Library:
         with self._lock:
             result: list[dict[str, Any]] = []
             missing: list[str] = []
+            plan = None
             for source_id in dict.fromkeys(ids):
                 if source_id in self._passages:
                     source = copy.deepcopy(self._passages[source_id])
@@ -888,7 +962,8 @@ class Library:
                     note = self._notes[self._note_aliases.get(source_id, source_id)]
                     passages = copy.deepcopy(note["passages"])
                     if query:
-                        plan = _query_plan(query, self._passages.values())
+                        if plan is None:
+                            plan = _query_plan(query, list(self._passages.values()))
                         passages.sort(key=lambda item: self._score(item, query, plan), reverse=True)
                     result.append({
                         "id": note["id"], "note_id": note["id"], "title": note["title"],
