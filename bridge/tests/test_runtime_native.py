@@ -101,6 +101,28 @@ class RuntimeNativeTests(unittest.TestCase):
                 self.assertEqual([r["id"] for r in result["turns"]], ["good"])
                 self.assertEqual([r["id"] for r in result["pending"]], ["partial"])
 
+    def test_old_turn_access_denial_blocks_weekly_archive_without_retry_or_raw_error(self):
+        tail = {**turn("restricted", 110, 130), "nextItemCursor": "older"}
+        first = page([turn("good", 210, 230), tail])
+        for failure in (
+            {"content": [{"type": "text", "text": "Permission denied: PRIVATE, too large"}]},
+            {"content": [{"type": "text", "text": "权限不足 PRIVATE"}]},
+            {"structuredContent": {"error": {"code": "access_denied", "message": "PRIVATE"}}},
+            {"structuredContent": {"statusCode": 403, "message": "PRIVATE"}},
+        ):
+            with self.subTest(failure=failure):
+                native = self.paged_native()
+                native.rpc.request.side_effect = [{"structuredContent": first}] + [{"isError": True, **failure}] * 3
+                result = self.runtime._read_new_turns(native, {**self.meta, "until": 300},
+                                                      self.state, defer_before=200)
+                self.assertEqual(native.rpc.request.call_count, 2)
+                self.assertFalse(result["complete"])
+                self.assertEqual(result["error_codes"], ["native_call_failed"])
+                self.assertEqual(result["deferred_turns"], {})
+                self.assertEqual([t["id"] for t in result["pending"]], ["restricted"])
+                self.assertEqual([t["id"] for t in result["turns"]], ["good"])
+                self.assertNotIn("PRIVATE", str(result))
+
     def test_item_limits_shrink_on_same_cursor_and_restart_for_each_sibling(self):
         rows = [{**turn(key, 150, 190), "nextItemCursor": key} for key in ("a", "b", "c")]
 

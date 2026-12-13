@@ -297,7 +297,7 @@ class IncrementalTests(unittest.TestCase):
         ]
         selected = flow.select_turns(self.state, "old", turns)
         self.assertEqual([t["id"] for t in selected["turns"]], ["late"])
-        self.assertEqual(len(selected["pending"]), 3)
+        self.assertEqual([t["id"] for t in selected["pending"]], ["running", "missing-date"])
         self.assertNotIn("id", turns[1])  # The native input is not mutated.
 
     def test_failed_readback_and_running_turn_leave_checkpoint_unchanged(self):

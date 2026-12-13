@@ -20,7 +20,7 @@ from bridge.model import model_identity
 from .cloud import Cloud, CloudError
 from .content_policy import ARCHIVE_PROMPT, parse_summary, source_only_reason, validate_note
 from .incremental import (CheckpointStore, atomic_json, load_state, normalize_turn,
-                          path_key, plan_local, select_plan, select_turns, stamp, turn_version, writer_lock)
+                          path_key, plan_local, select_plan, select_turns, stamp, turn_status, turn_version, writer_lock)
 from .ingest import (extract_path, extract_text, extract_upload, semantic_title, source_link,
                      write_note, _filename, _note_matches, IngestError)
 from .jobs import JobStore
@@ -349,6 +349,12 @@ class Runtime:
                 return
             if context.get("lost"):
                 raise Cancelled("执行已取消或连接中断，已完成项保留")
+            # Long conversations can yield hundreds of pages with the same
+            # label. Keep lease/cancellation checks, but coalesce duplicate
+            # progress-only requests. Never coalesce results or save stages.
+            if (context["remote"] and result is None and stage == context.get("stage")
+                    and stage.startswith("正在检查对话 ") and time.monotonic() - context.get("stage_at", 0) < 3):
+                return
             if context.get("timings") is not None:
                 timings = context["timings"]
                 if not timings["stages"] or timings["stages"][-1]["stage"] != stage:
@@ -360,6 +366,7 @@ class Runtime:
                 context["lost"] = True
                 raise Cancelled(str(e)) from e
             context["stage"] = stage
+            context["stage_at"] = time.monotonic()
 
     def _heartbeat(self):
         while not self.stop.wait(20):
@@ -920,30 +927,27 @@ class Runtime:
                 unique[row["id"]] = row
         return list(unique.values()), warnings
 
-    def _read_new_turns(self, native, metadata, state, *, progress_label=None):
+    def _read_new_turns(self, native, metadata, state, *, progress_label=None, defer_before=None):
         from bridge import coverage_flags
         tid = metadata["id"]
         previous = state["threads"].get(tid, {})
         cursor, seen, selected, pending = None, set(), [], []
         complete, errors, error_codes = False, [], []
         outstanding_turns, outstanding_reasons = [], []
+        recheck_running = False
+        deferred = {}
+        prior_deferred = previous.get("deferred_turns", {})
 
         def pending_detail(raw, *, reason_code=None, reason=None):
             turn = normalize_turn(raw)
             status = turn.get("status")
             status = status if isinstance(status, str) else "unknown"
-            normalized = status.casefold().replace("_", "").replace("-", "")
+            normalized = turn_status(turn)
             if not reason_code:
                 if normalized in {"inprogress", "running", "processing"}:
                     reason_code, reason = "running", "轮次仍在执行中，完成后再整理"
                 elif normalized in {"queued", "pending"}:
                     reason_code, reason = "queued", "轮次尚在等待执行"
-                elif normalized in {"cancelled", "canceled"}:
-                    reason_code, reason = "cancelled", "轮次已取消，继续原对话后再整理"
-                elif normalized in {"interrupted", "aborted", "stopped"}:
-                    reason_code, reason = "interrupted", "轮次已中断，尚未完成"
-                elif normalized in {"failed", "error"}:
-                    reason_code, reason = "failed_turn", "轮次执行失败，尚未形成已完成内容"
                 elif coverage_flags(turn, ignore_command_previews=True)["partial"]:
                     reason_code, reason = "truncated", "轮次正文截断或未完整加载，尚未登记"
                 elif status == "completed":
@@ -992,8 +996,14 @@ class Runtime:
                 break
             page_turns = response.get("turns", [])
             chosen = select_turns(state, tid, page_turns, after=metadata.get("after"), until=metadata.get("until"))
-            pending.extend(chosen["pending"])
             for turn in chosen["pending"]:
+                # A weekly window only covers answers finished by its cutoff.
+                # Revisit open turns even if the directory timestamp stays put.
+                if metadata.get("until") and turn_status(turn) in {
+                        "inprogress", "running", "processing", "queued", "pending"}:
+                    recheck_running = True
+                    continue
+                pending.append(turn)
                 pending_detail(turn)
             page = response.get("page", {})
             # A page-level truncation invalidates candidates on that page, not
@@ -1014,6 +1024,16 @@ class Runtime:
                     except Cancelled:
                         raise
                     except Exception as error:
+                        # Only a specific, previously completed answer whose
+                        # item pages failed after native fallback can be isolated.
+                        # Directory/turn-page, protocol and transport failures
+                        # still block acceptance, as do gaps in the current week.
+                        finished = stamp(turn["completedAt"])
+                        old_gap = (defer_before is not None and finished <= stamp(defer_before))
+                        if (isinstance(error, BridgeError) and error.code in {"native_oversized", "native_read_failed"}
+                                and (old_gap or prior_deferred.get(turn["id"]) == finished)):
+                            deferred[turn["id"]] = finished
+                            continue
                         pending.append(turn)
                         pending_detail(turn, reason_code="pagination_incomplete", reason="本轮分段正文未读完，尚未登记")
                         error_codes.append(getattr(error, "code", "native_read"))
@@ -1050,6 +1070,7 @@ class Runtime:
             unique.setdefault(turn["id"], turn)
         return {"turns": list(unique.values()),
                 "pending": pending, "complete": complete, "errors": errors, "error_codes": error_codes, "cursor": cursor,
+                "recheck_running": recheck_running, "deferred_turns": deferred,
                 "outstanding": {"turns": outstanding_turns, "reasons": outstanding_reasons}}
 
     def _discover_files(self, state):
@@ -1161,20 +1182,25 @@ class Runtime:
         oversized = {key for key, value in state["threads"].items()
                      if str(value.get("coverage", "")).startswith("partial_oversized") and value.get("pending")}
         oversized.update(self._known_restricted_threads(metadata, state))
+        # A modern desktop can retry old oversized sources in segments. The
+        # interactive preview still requires explicit opt-in for these threads.
+        retry_large = until is not None and getattr(native, "supports_item_cursor", False) is True
         rows = [row for row in metadata if row["id"] not in excluded and (ids is None or row["id"] in ids)
-                and (preview or ids is not None or row["id"] not in oversized)]
+                and (preview or ids is not None or retry_large or row["id"] not in oversized)]
         selection_state = state
-        if preview or ids is not None:
+        if preview or ids is not None or retry_large:
             # Explicit opt-in may retry an unchanged restricted source. The real
             # checkpoint is not changed until complete turns have been read back.
             selection_state = copy.deepcopy(state)
             for key in oversized:
                 if key in selection_state["threads"]:
                     selection_state["threads"][key]["coverage"] = "partial"
+                    selection_state["threads"][key]["pending"] = True
         selected = select_plan(selection_state, threads=rows, boundary=self._baseline(state), until=until)
         selected.update(listed=len(metadata), excluded_ids=excluded, listing_warnings=warnings,
-                        listed_ids={row["id"] for row in metadata}, oversized_ids=oversized, cache_info=cache_info,
-                        restricted_titles={row["id"]: row.get("title") or "内容过长的对话" for row in metadata if row["id"] in oversized})
+                        listed_ids={row["id"] for row in metadata}, oversized_ids=set() if retry_large else oversized,
+                        cache_info=cache_info, restricted_titles={row["id"]: row.get("title") or "内容过长的对话"
+                            for row in metadata if row["id"] in oversized})
         return selected
 
     def run_update_preview(self, job):
@@ -1390,6 +1416,26 @@ class Runtime:
                 with self.native_factory() as native:
                     selected = self._thread_candidates(native, state, ids=scope["threads"],
                         until=archive_window["until"] if archive_window else None)
+                    if archive_window and job["input"].get("retry_of"):
+                        # The checkpoint deliberately caps updatedAt at Friday.
+                        # A retry of this exact journal need not page through an
+                        # unchanged, verified conversation with newer activity.
+                        checked = {key.rsplit(":part:", 1)[0] for key, item in journal["items"].items()
+                                   if key.startswith("thread:") and item.get("done")}
+                        last_result = journal.get("result") or {}
+                        incomplete = {row.get("thread_id") for lane in ("errors", "outstanding")
+                                      for row in last_result.get(lane, [])}
+                        remaining = []
+                        for row in selected["threads"]:
+                            saved = state["threads"].get(row["id"], {})
+                            key = f"thread:{row['id']}:{row.get('updatedAt')}"
+                            if (key in checked and row["id"] not in incomplete
+                                    and saved.get("pending") is False and not saved.get("deferred_turns")
+                                    and stamp(saved.get("updatedAt")) >= stamp(archive_window["until"])):
+                                selected["skipped"]["threads"] += 1
+                            else:
+                                remaining.append(row)
+                        selected["threads"] = remaining
                     excluded_thread_ids = selected["excluded_ids"]
                     restricted_threads = selected["restricted_titles"]
                     warnings = selected["listing_warnings"]
@@ -1413,7 +1459,8 @@ class Runtime:
                         try:
                             progress_label = f"正在检查对话 {thread_index}/{len(selected['threads'])}：{title}"
                             self.progress(progress_label)
-                            evidence = self._read_new_turns(native, thread, state, progress_label=progress_label)
+                            evidence = self._read_new_turns(native, thread, state, progress_label=progress_label,
+                                defer_before=archive_window["since"] if archive_window else None)
                             if not evidence["complete"]:
                                 result["sources"]["threads"]["status"] = "partial"
                                 result["sources"]["threads"]["pending"] = (
@@ -1472,9 +1519,13 @@ class Runtime:
                             elif evidence["complete"]:
                                 # A metadata-only change advances its checked timestamp using a private record.
                                 summary = f"# {title}\n\n本次原生检查未发现未总结的已完成轮次。\n\n检查时间：{now_iso()}"
+                                if evidence["deferred_turns"]:
+                                    summary = f"# {title}\n\n旧轮次正文缺页，单独保留，下期重查。\n\n检查时间：{now_iso()}"
                             source = {"id": thread["id"], "title": title, "updatedAt": thread.get("updatedAt"),
                                       "turns": evidence["turns"], "complete": evidence["complete"],
                                       "pending": not evidence["complete"], "after": thread.get("after"),
+                                      "recheck_running": evidence["recheck_running"],
+                                      "deferred_turns": evidence["deferred_turns"], "thread_title": title,
                                       "coverage": thread.get("coverage"),
                                       "source_type": "automation" if automation_only else "user"}
                             if archive_window:
@@ -1518,6 +1569,15 @@ class Runtime:
             # selection. Keep that debt visible rather than accepting a whole
             # week while its checkpoint still says pending.
             current_state = load_state(self.cfg["state_path"])
+            # Keep the retry identities private. A missing source retains its
+            # old gap; a fresh read error is handled separately above.
+            result["deferred"] = [
+                {"title": item.get("deferred_title") or item.get("title") or "历史对话",
+                 "count": len(item["deferred_turns"]),
+                 "reason": "旧轮次正文缺页，下次周归档自动重查"}
+                for item in current_state["threads"].values() if item.get("deferred_turns")]
+            for entry in result["deferred"]:
+                result["warnings"].append(f"{entry['title']}：{entry['count']} 轮历史正文缺页，单独保留并自动重查。")
             result["checkpoint_debt"] = [
                 {"title": item.get("title") or "待补对话", "coverage": item.get("coverage", "partial")}
                 for thread_id, item in current_state["threads"].items() if item.get("pending")

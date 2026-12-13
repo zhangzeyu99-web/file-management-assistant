@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from bridge import BridgeError
 from engine.incremental import load_state, path_key
 from engine.update_scope import selection_input
 from tests.test_runtime import fixture, execute_one, page, turn
@@ -170,7 +171,6 @@ class UpdateScopeTests(unittest.TestCase):
         self.assertEqual([], self.model.prompts)
 
     def test_new_read_limit_errors_include_thread_id_and_prevent_next_default_repeat(self):
-        from bridge import BridgeError
         self.known("limited", pending=True, coverage="increment_only")
         self.native.pages["limited"] = BridgeError("native_oversized", "该线程超过原生读取限制；保留部分覆盖及续读边界。")
         before = self.state_path.read_bytes()
@@ -188,12 +188,13 @@ class UpdateScopeTests(unittest.TestCase):
         preview = self.run_job("update_preview")
         self.assertFalse(preview["result"]["candidates"][0]["selected"])
 
-    def test_named_outstanding_running_and_interrupted_are_not_errors_or_acknowledged(self):
+    def test_only_running_stays_pending_for_manual_updates(self):
         self.known("所选进展")
         self.native.pages["所选进展"] = page([
             turn("running", 170, status="inProgress", text="PRIVATE_PENDING_BODY"),
             turn("stopped", 160, status="interrupted", text="PRIVATE_INTERRUPTED_BODY"),
             turn("cancelled", 155, status="cancelled", text="PRIVATE_CANCELLED_BODY"),
+            turn("failed", 154, status={"type": "failed"}, text="PRIVATE_FAILED_BODY"),
             turn("done", 101, 150, text="新增已完成事实"),
         ])
         first = self.run_job(payload={"selection": {"threads": ["所选进展"], "files": []}})
@@ -204,13 +205,11 @@ class UpdateScopeTests(unittest.TestCase):
         self.assertEqual("所选进展", outstanding["thread_id"])
         self.assertEqual("所选进展", outstanding["title"])
         by_id = {row["turn_id"]: row for row in outstanding["turns"]}
-        self.assertEqual({"running", "stopped", "cancelled"}, set(by_id))
+        self.assertEqual({"running"}, set(by_id))
         self.assertEqual("inProgress", by_id["running"]["status"])
         self.assertEqual("running", by_id["running"]["reason_code"])
-        self.assertEqual("interrupted", by_id["stopped"]["reason_code"])
-        self.assertEqual("cancelled", by_id["cancelled"]["reason_code"])
         self.assertIn("执行中", outstanding["reason"])
-        self.assertIn("中断", outstanding["reason"])
+        self.assertNotIn("中断", outstanding["reason"])
         self.assertNotIn("PRIVATE_", json.dumps(outstanding))
         self.assertEqual({"done"}, set(self.state()["threads"]["所选进展"]["turns"]))
         retry = execute_one(self.runtime, self.runtime.retry_job(first["id"]))
@@ -218,6 +217,107 @@ class UpdateScopeTests(unittest.TestCase):
         self.assertEqual(first["result"]["notes"], retry["result"]["notes"])
         self.assertEqual(first["result"]["outstanding"], retry["result"]["outstanding"])
         self.assertEqual(1, len(self.model.prompts))
+
+    def test_terminal_only_retires_pending_without_summary_and_keeps_future_continuation(self):
+        self.known("old", pending=True, turns={"saved": ["completed", 75]})
+        ignored = [turn(status, 140, status=status, text="PRIVATE_FAILED_BODY", truncated=True)
+                   for status in ("interrupted", "aborted", "cancelled", "failed", "error", "stopped")]
+        self.native.pages["old"] = page(ignored)
+        first = self.run_job()
+        self.assertEqual("completed", first["status"], first)
+        self.assertFalse(first["result"]["outstanding"] or first["result"]["notes"] or self.model.prompts)
+        saved = self.state()["threads"]["old"]
+        self.assertFalse(saved["pending"])
+        self.assertEqual({"saved": ["completed", 75]}, saved["turns"])
+        self.assertEqual(90, saved["through"])
+        self.run_job()
+        self.assertEqual([("old", None)], self.native.reads)
+        self.native.rows[0]["updatedAt"] = 300
+        self.native.pages["old"] = page([turn("follow", 201, 290), *ignored])
+        self.assertEqual("completed", self.run_job()["status"])
+        self.assertEqual({"saved", "follow"}, set(self.state()["threads"]["old"]["turns"]))
+        self.assertNotIn("PRIVATE_FAILED_BODY", "".join(self.model.prompts))
+
+    def test_weekly_defers_open_turns_and_rechecks_even_if_directory_time_is_unchanged(self):
+        self.known("old", pending=True, coverage="partial_oversized_turn")
+        self.native.supports_item_cursor = True
+        self.native.pages["old"] = page([turn("open", 180, status="inProgress"),
+                                          turn("quit", 170, status="failed"), turn("ready", 110, 130)])
+        first = self.run_job(payload={"weekly_archive": True, "until": "2026-10-20T19:00:00+08:00"})
+        self.assertEqual("completed", first["status"], first)
+        self.assertFalse(first["result"]["outstanding"] or first["result"]["checkpoint_debt"])
+        self.assertEqual({"ready"}, set(self.state()["threads"]["old"]["turns"]))
+        self.assertTrue(self.state()["threads"]["old"]["recheck_running"])
+        self.native.pages["old"] = page([turn("open", 180, 1792500000), turn("ready", 110, 130)])
+        again = self.run_job(payload={"weekly_archive": True, "until": "2026-10-27T19:00:00+08:00"})
+        self.assertEqual("completed", again["status"], again)
+        self.assertEqual({"ready", "open"}, set(self.state()["threads"]["old"]["turns"]))
+        self.assertNotIn("recheck_running", self.state()["threads"]["old"])
+
+    def test_weekly_old_item_gap_survives_new_work_then_repairs_without_metadata_change(self):
+        self.known("archive", pending=True)
+        gap = {**turn("missing", 125, 140, text="PRIVATE_PARTIAL"), "nextItemCursor": "tail"}
+        self.native.pages["archive"] = page([turn("new", 151, 180), gap])
+        def unavailable(*args, **kwargs):
+            raise BridgeError("native_read_failed", "分段读取失败")
+        self.native.complete_turn_items = unavailable
+        def week(day):
+            return self.run_job(payload={"weekly_archive": True, "until": day + "T19:00:00+08:00"})
+        first = week("2026-10-23")
+        self.assertEqual("completed", first["status"], first)
+        self.assertEqual(1, first["result"]["deferred"][0]["count"])
+        self.assertNotIn("PRIVATE_PARTIAL", "".join(self.model.prompts))
+        self.assertFalse(first["result"]["outstanding"] or first["result"]["checkpoint_debt"])
+        before = self.state()["threads"]["archive"]
+        self.assertEqual({"missing": 140}, before["deferred_turns"])
+        self.assertEqual({"new"}, set(before["turns"]))
+        self.assertEqual(90, before["through"])
+        second = week("2026-10-30")
+        self.assertEqual("completed", second["status"], second)
+        self.assertEqual(first["result"]["deferred"], second["result"]["deferred"])
+        self.assertEqual([], second["result"]["notes"])
+        self.native.complete_turn_items = lambda *a, **kw: turn("missing", 125, 140, text="恢复的历史正文")
+        third = week("2026-11-06")
+        self.assertEqual("completed", third["status"], third)
+        self.assertEqual([], third["result"]["deferred"])
+        self.assertIn("恢复的历史正文", self.model.prompts[-1])
+        final = self.state()["threads"]["archive"]
+        self.assertNotIn("deferred_turns", final)
+        self.assertEqual({"new", "missing"}, set(final["turns"]))
+        self.assertEqual(2, len(self.model.prompts))
+
+    def test_same_week_retry_skips_verified_post_cutoff_thread_but_later_week_reads_it(self):
+        for name in ("checked", "failed"):
+            self.known(name)
+            self.native.rows[-1]["updatedAt"] = 1793000000
+        self.native.pages["checked"] = page([turn("later", 1792999900, 1793000000), turn("due", 101, 140)])
+        self.native.pages["failed"] = BridgeError("native_read_failed", "暂不可用")
+        first = self.run_job(payload={"weekly_archive": True, "until": "2026-10-23T19:00:00+08:00"})
+        self.assertEqual("partial", first["status"])
+        self.native.reads.clear()
+        self.native.pages["failed"] = page([turn("recovered", 135, 158)])
+        second = execute_one(self.runtime, self.runtime.retry_job(first["id"]))
+        self.assertEqual("completed", second["status"], second)
+        self.assertEqual([("failed", None)], self.native.reads)
+        self.assertEqual(2, len(second["result"]["notes"]))
+        third = self.run_job(payload={"weekly_archive": True, "until": "2026-10-30T19:00:00+08:00"})
+        self.assertEqual("completed", third["status"])
+        self.assertEqual({"later", "due"}, set(self.state()["threads"]["checked"]["turns"]))
+
+    def test_current_week_item_failure_and_old_protocol_error_still_block(self):
+        self.known("archive", pending=True)
+        until = "2026-10-23T19:00:00+08:00"
+        for end, code in ((1792584000, "native_read_failed"), (150, "protocol_error"),
+                          (150, "native_timeout"), (150, "native_call_failed")):
+            with self.subTest(end=end, code=code):
+                gap = {**turn("missing", end-5, end), "nextItemCursor": "tail"}
+                self.native.pages["archive"] = page([gap])
+                with patch.object(self.native, "complete_turn_items", create=True, side_effect=BridgeError(code, "读取失败")):
+                    job = self.run_job(payload={"weekly_archive": True, "until": until})
+                self.assertEqual("partial", job["status"], job)
+                self.assertTrue(job["result"]["outstanding"] and job["result"]["errors"])
+                self.assertEqual([], job["result"]["deferred"])
+                self.assertNotIn("missing", self.state()["threads"]["archive"]["turns"])
 
     def test_named_outstanding_distinguishes_truncated_turn_from_unread_pages(self):
         self.known("截断资料")

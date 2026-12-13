@@ -134,11 +134,13 @@ class WeeklyRunnerTests(unittest.TestCase):
         self.assertEqual(sum(path == "jobs" and payload is not None for path, payload in self.api.calls), 1)
 
     def test_accept_rejects_partial_unsynced_and_empty_note_without_advancing(self):
-        for problem in ("partial", "unsynced", "empty"):
+        for problem in ("partial", "unsynced", "empty", "outstanding", "sync_pending"):
             with self.subTest(problem=problem):
                 job, review = self.completed()
                 if problem == "partial":
                     self.api.jobs[job["id"]]["status"] = "partial"
+                elif problem in {"outstanding", "sync_pending"}:
+                    self.api.jobs[job["id"]]["result"][problem] = True
                 elif problem == "unsynced":
                     self.api.jobs[job["id"]]["result"]["synced"] = False
                 else:
@@ -150,6 +152,8 @@ class WeeklyRunnerTests(unittest.TestCase):
 
     def test_accept_reads_real_remote_redacted_note_and_requires_old_debt_review(self):
         job, review = self.completed(["weekly-old"])
+        isolated = [{"title": "早期记录", "count": 1, "reason": "正文缺页"}]
+        self.api.jobs[job["id"]]["result"]["deferred"] = isolated
         bad_review = {key: value for key, value in review.items() if key != "pending_debt_checked"}
         with self.assertRaises(RunnerError):
             self.runner.accept(job["id"], bad_review)
@@ -165,6 +169,7 @@ class WeeklyRunnerTests(unittest.TestCase):
         state = json.loads((self.data / "weekly-archive.json").read_text(encoding="utf-8"))
         self.assertTrue(state["last_success"]["receipt"]["online_readback"])
         self.assertEqual(state["last_success"]["receipt"]["pending_job_ids"], ["weekly-old"])
+        self.assertEqual(state["last_success"]["receipt"]["deferred"], isolated)
         self.assertIsNone(self.runner.status()["active"]["outstanding_job_id"])
         self.assertEqual(self.runner.queue()["action"], "already_accepted")
 

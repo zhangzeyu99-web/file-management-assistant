@@ -137,6 +137,16 @@ class StdioRpc:
 def decode_tool_result(result: dict[str, Any]) -> dict[str, Any]:
     if result.get("isError"):
         detail = " ".join(str(item.get("text", "")) for item in result.get("content", []))
+        # A denied call must never be retried as a smaller page or deferred
+        # as an old content gap. Keep upstream details out of the exception.
+        error = detail + " " + json.dumps(result.get("structuredContent"), ensure_ascii=False)
+        if re.search(
+            r"\b(?:unauthori[sz]ed|unauthenticated|forbidden|not[_ -]authori[sz]ed|insufficient[_ -]permissions?)\b"
+            r"|(?:access|permission)[_ -](?:is )?denied|not have (?:access|permission)|auth(?:entication)?[_ -]required"
+            r"|(?:^|http|status(?:[_ -]?code)?|code)[\s\"':=]*40[13]\b"
+            r"|权限不足|无权|没有权限|未授权|拒绝访问|访问被拒绝|禁止访问", error, re.I,
+        ):
+            raise BridgeError("native_call_failed", "Codex 拒绝原生工具请求，请检查对话访问权限。")
         if re.search(r"too (?:large|long)|oversized|exceed.{0,35}(?:limit|size)|超限|超过.{0,12}限制", detail, re.I):
             raise BridgeError("native_oversized", "该线程超过原生读取限制；保留部分覆盖及续读边界。")
         raise BridgeError("native_read_failed", "原生来源读取失败；请保留检查点并稍后重试。")

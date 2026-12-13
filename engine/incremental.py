@@ -345,7 +345,9 @@ def select_plan(state, files=None, threads=None, feishu=None, *, boundary=None, 
                 continue
         unchanged = previous and item.get("updatedAt") is not None and stamp(item["updatedAt"]) <= stamp(previous.get("updatedAt"))
         oversized = previous and str(previous.get("coverage", "")).startswith("partial_oversized")
-        if unchanged and (not previous.get("pending") or oversized):
+        revisit = previous and (previous.get("recheck_running") or
+                                (ceiling is not None and previous.get("deferred_turns")))
+        if unchanged and not revisit and (not previous.get("pending") or oversized):
             skipped += 1
             continue
         planned = {**item, "action": "续聊检查" if previous else "新线程",
@@ -376,6 +378,18 @@ def normalize_turn(turn):
         status = status.get("type", status.get("status"))
     result["status"] = "completed" if status in ("completed", "complete", "succeeded") else status
     return result
+
+
+# These are terminal states of individual Codex turns, never transport,
+# model, checkpoint or job errors. They carry no completed answer to collect.
+DISCARDED_TURN_STATES = frozenset({
+    "interrupted", "aborted", "stopped", "cancelled", "canceled", "failed", "error",
+})
+
+
+def turn_status(turn):
+    status = turn.get("status")
+    return status.casefold().replace("_", "").replace("-", "") if isinstance(status, str) else ""
 
 
 def turn_version(turn):
@@ -432,6 +446,8 @@ def select_turns(state, thread_id, turns, *, after=None, until=None):
     emitted = set()
     for raw in turns:
         turn = normalize_turn(raw)
+        if turn_status(turn) in DISCARDED_TURN_STATES:
+            continue
         if ceiling is not None:
             try:
                 if stamp(turn.get("startedAt")) > ceiling or stamp(turn.get("completedAt")) > ceiling:
@@ -534,10 +550,29 @@ class CheckpointStore:
                                 previous.setdefault("incremental_boundary", stamp(item["after"]))
                                 previous.setdefault("through", stamp(item["after"]))
                             previous.setdefault("through", 0)
+                            # A deferred item is deliberately outside the successful
+                            # turn map. Only a read-back receipt may retire its ID.
+                            deferred = dict(previous.get("deferred_turns", {}))
+                            deferred.update(item.get("deferred_turns", {}))
+                            for turn in turns:
+                                deferred.pop(turn["id"], None)
+                            if deferred:
+                                previous["deferred_turns"] = deferred
+                                if item.get("thread_title"):
+                                    previous["deferred_title"] = item["thread_title"]
+                            else:
+                                previous.pop("deferred_turns", None)
+                                previous.pop("deferred_title", None)
                             previous["pending"] = bool(item.get("pending"))
                             if item.get("complete"):
+                                if item.get("recheck_running"):
+                                    previous["recheck_running"] = True
+                                else:
+                                    previous.pop("recheck_running", None)
                                 previous["updatedAt"] = max(stamp(previous.get("updatedAt")), stamp(item["updatedAt"]))
-                                previous["through"] = max(stamp(previous["through"]), max((stamp(t["startedAt"]) for t in turns), default=0))
+                                # Do not move the pagination stop past an unread answer.
+                                if not deferred and not item.get("recheck_running"):
+                                    previous["through"] = max(stamp(previous["through"]), max((stamp(t["startedAt"]) for t in turns), default=0))
                             if "title" in item:
                                 previous["title"] = item["title"]
                             if item.get("source_type") in {"user", "automation"}:

@@ -198,6 +198,7 @@ class WeeklyRunner:
             result = job.get("result")
             if (not _weekly(job) or job.get("status") != "completed" or not isinstance(result, dict)
                     or result.get("partial") or result.get("errors") or result.get("checkpoint_debt")
+                    or result.get("outstanding") or result.get("sync_pending")
                     or result.get("synced") is not True):
                 raise RunnerError("实际任务须 completed、无未完成来源且已同步线上，才能验收。")
             notes = result.get("notes")
@@ -253,7 +254,7 @@ class WeeklyRunner:
                 raise RunnerError("线上快照或笔记尚未读回一致，未验收。") from None
             receipt = {"job_status": job["status"], "quality_checked": True, "local_readback": True,
                        "online_synced": True, "online_readback": True, "online_synced_at": online["synced_at"],
-                       "note_ids": note_ids, "notes": readbacks,
+                       "note_ids": note_ids, "notes": readbacks, "deferred": result.get("deferred", []),
                        "topics": review["topics"], "assessment": review["assessment"],
                        "pending_debt_checked": review.get("pending_debt_checked", not pending), "pending_job_ids": pending}
             accepted = advance_window(self.data, result.get("archive_window"), job_id,

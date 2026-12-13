@@ -323,6 +323,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(send.call_args_list[0], send.call_args_list[1])
         send.assert_called_with("agent/jobs/weekly", {"owner": runtime.owner, "stage": "检查目录", "result": None})
 
+    def test_repeated_page_checks_coalesce_without_hiding_result_or_cancellation(self):
+        runtime = self.runtime
+        runtime.current = {"remote": True, "job": {"id": "weekly"}, "stage": "准备", "lost": False}
+        label = "正在检查对话 1/1：资料"
+        with patch.object(runtime.cloud, "request", return_value={"ok": True}) as send:
+            runtime.progress(label)
+            runtime.progress(label)
+            self.assertEqual(send.call_count, 1)
+            runtime.progress(label, {"notes": []})
+            runtime.current["stage_at"] -= 4
+            runtime.progress(label)
+            self.assertEqual(send.call_count, 3)
+            runtime.current["lost"] = True
+            with self.assertRaises(Cancelled):
+                runtime.progress(label)
+            self.assertEqual(send.call_count, 3)
+
     def test_failed_heartbeat_stops_renewing_and_never_retries_a_cancellation(self):
         runtime = self.runtime
         for code, attempts in (("cloud_unavailable", 2), ("cloud_request_conflict", 1), ("cloud_auth", 1)):
