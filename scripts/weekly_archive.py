@@ -6,17 +6,18 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from engine.incremental import atomic_json, stamp, writer_lock
+from engine.incremental import atomic_json, load_state, stamp, writer_lock
 from engine.cloud import Cloud
 from engine.privacy import redact_text
 from engine.settings import load_settings
-from engine.weekly import advance_window
+from engine.weekly import advance_window, unconfirmed_threads
 
 
 CHINA = timezone(timedelta(hours=8))
@@ -88,6 +89,7 @@ class WeeklyRunner:
         self.vault = Path(config["obsidian_vault"]).resolve()
         self.active_path = self.data / "weekly-active.json"
         self.config_path = config.get("_config_path")
+        self.state_path = config.get("state_path")
         self.request = request or LocalAPI(api or f"http://127.0.0.1:{config.get('port', 8767)}")
         self.cloud = cloud or Cloud(config.get("cloud_url", ""), self.data / "service-token.dpapi")
         self.now = now or datetime.now(timezone.utc)
@@ -127,6 +129,22 @@ class WeeklyRunner:
         active.update(outstanding_job_id=job_id, until=job["input"].get("until"))
         self._save(active)
 
+    def _missing(self, job):
+        if not self.state_path:
+            return set()
+        lineage = job["input"].get("retry_of") or job["id"]
+        if not isinstance(lineage, str) or not lineage or not all(c.isalnum() or c in "-_" for c in lineage):
+            raise RunnerError("周任务身份异常，保留原记录。")
+        path = self.data / "runs" / lineage / "journal.json"
+        if not path.is_file():
+            raise RunnerError("找不到本机的周任务记录，请回到执行归档的工作区核对。")
+        journal = json.loads(path.read_text(encoding="utf-8-sig"))
+        until = stamp(job["input"].get("until"))
+        if (journal.get("id") != lineage or not until
+                or stamp(journal.get("archive_window", {}).get("until")) != until):
+            raise RunnerError("周任务身份或截止时间与本机记录不一致。")
+        return unconfirmed_threads(journal, load_state(self.state_path))
+
     def queue(self, until=None):
         endpoint = stamp(until) if until is not None else latest_friday(self.now).timestamp()
         if not 0 < endpoint <= self.now.timestamp():
@@ -147,13 +165,31 @@ class WeeklyRunner:
             outstanding = self._job(active["outstanding_job_id"]) if active.get("outstanding_job_id") else None
             if outstanding and not _weekly(outstanding):
                 raise RunnerError("跟踪记录指向非周任务，未自动替换。")
-            if outstanding and outstanding.get("status") in {"completed", "cancelled"}:
-                action = "awaiting_acceptance" if outstanding["status"] == "completed" else "blocked"
-                return {"ok": True, "action": action, "job": outstanding, "active": active}
+            repair = False
+            if outstanding and outstanding.get("status") == "cancelled":
+                return {"ok": True, "action": "blocked", "job": outstanding, "active": active}
+            if outstanding and outstanding.get("status") == "completed":
+                if not self._missing(outstanding):
+                    return {"ok": True, "action": "awaiting_acceptance", "job": outstanding, "active": active}
+                if not health["weekly_archive"].get("journal_recovery"):
+                    raise RunnerError("有上次未保存的对话，请重启更新后的本机工作台再继续。")
+                repair = True
             running = [job for job in listing["items"]
                        if job.get("kind") == "update" and job.get("status") in {"queued", "running"}]
             if any(not _weekly(job) for job in running) or len(running) > 1:
                 return {"ok": True, "action": "busy", "jobs": running, "active": active}
+            if repair:
+                lineage = outstanding["input"].get("retry_of") or outstanding["id"]
+                request_id = lineage + "-reconcile"
+                if running and running[0]["id"] != request_id:
+                    return {"ok": True, "action": "busy", "jobs": running, "active": active}
+                payload = {"weekly_archive": True, "until": outstanding["input"]["until"],
+                           "retry_of": lineage, "journal_recovery": True}
+                job = self.request("jobs", {"kind": "update", "input": payload, "request_id": request_id})
+                if job.get("id") != request_id or not _weekly(job) or job["input"] != payload:
+                    return {"ok": True, "action": "busy", "job": job, "active": active}
+                self._remember(active, job)
+                return {"ok": True, "action": "reconciling", "execution": execution, "job": job, "active": active}
             if running:
                 job = self._job(running[0]["id"])
                 if outstanding and job["id"] != outstanding["id"]:
@@ -184,10 +220,18 @@ class WeeklyRunner:
             self._remember(active, job)
             return {"ok": True, "action": "queued", "execution": execution, "job": job, "active": active}
 
-    def status(self, job_id=None):
+    def status(self, job_id=None, *, wait=0):
         active = self._active()
         selected = job_id or active.get("outstanding_job_id")
-        return {"ok": True, "job": self._job(selected) if selected else None, "active": active}
+        deadline = time.monotonic() + wait
+        job = self._job(selected) if selected else None
+        while job and job.get("status") in {"queued", "running"}:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(15, remaining))
+            job = self._job(selected)
+        return {"ok": True, "job": job, "active": active}
 
     def accept(self, job_id, review):
         with writer_lock(self.active_path.with_suffix(".lock")):
@@ -201,6 +245,8 @@ class WeeklyRunner:
                     or result.get("outstanding") or result.get("sync_pending")
                     or result.get("synced") is not True):
                 raise RunnerError("实际任务须 completed、无未完成来源且已同步线上，才能验收。")
+            if self._missing(job):
+                raise RunnerError("原任务仍有已完成轮次未保存，请用 queue 按原窗口补齐。")
             notes = result.get("notes")
             if not isinstance(notes, list) or any(not isinstance(note, dict) for note in notes):
                 raise RunnerError("任务笔记列表无效。")
@@ -267,6 +313,24 @@ class WeeklyRunner:
                     "online_readback": True, "pending_job_ids_reviewed": pending}
 
 
+def brief_status(reply):
+    """Poll without repeatedly sending note lists, old job IDs or source details."""
+    active = reply.get("active") or {}
+    job = reply.get("job") or {}
+    result = job.get("result") or {}
+    summary = {key: reply[key] for key in ("ok", "action", "execution") if key in reply}
+    summary.update(until=active.get("until"), pending_jobs=len(active.get("pending_job_ids") or []))
+    if reply.get("action") == "busy":
+        summary["busy_jobs"] = len(reply.get("jobs") or [job])
+    if job:
+        summary.update(job=job.get("id"), status=job.get("status"), stage=job.get("stage"),
+                       saved=len(result.get("notes") or []), partial=bool(result.get("partial")),
+                       errors=len(result.get("errors") or []), outstanding=len(result.get("outstanding") or []),
+                       debt=len(result.get("checkpoint_debt") or []), deferred=len(result.get("deferred") or []),
+                       synced=result.get("synced"))
+    return summary
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", help="可选私有配置；默认沿用已选工作区或本项目配置")
@@ -276,6 +340,10 @@ def main(argv=None):
     queue.add_argument("--until", help="可选冻结上界（带时区 ISO），默认最近一个周五北京时间 19:00")
     status = commands.add_parser("status", help="读取真实任务状态")
     status.add_argument("--job")
+    status.add_argument("--wait", type=int, default=0, choices=range(46), metavar="0-45",
+                        help="运行中在本机等待，任务结束即返回，最多 45 秒")
+    for command in (queue, status):
+        command.add_argument("--brief", action="store_true", help="只返回进度和核对数量，详情用 status")
     accept = commands.add_parser("accept", help="真实读回后登记人工/自动化质量验收")
     accept.add_argument("--job", required=True)
     accept.add_argument("--review", required=True, help="已经完成质量复核的 JSON 文件")
@@ -286,10 +354,12 @@ def main(argv=None):
         if args.command == "queue":
             result = runner.queue(args.until)
         elif args.command == "status":
-            result = runner.status(args.job)
+            result = runner.status(args.job, wait=args.wait)
         else:
             review = json.loads(Path(args.review).read_text(encoding="utf-8-sig"))
             result = runner.accept(args.job, review)
+        if getattr(args, "brief", False):
+            result = brief_status(result)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (OSError, ValueError, TypeError, KeyError) as error:

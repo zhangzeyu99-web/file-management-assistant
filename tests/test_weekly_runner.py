@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from engine.incremental import atomic_json
 from engine.privacy import redact_text
 from engine.weekly import open_window
-from scripts.weekly_archive import LocalAPI, RunnerError, WeeklyRunner, latest_friday
+from scripts.weekly_archive import LocalAPI, RunnerError, WeeklyRunner, brief_status, latest_friday
 
 
 class FakeAPI:
@@ -95,6 +96,48 @@ class WeeklyRunnerTests(unittest.TestCase):
         if pending:
             review.update(pending_debt_checked=True, pending_job_ids=list(pending))
         return job, review
+
+    def test_completed_job_with_unconfirmed_versions_requires_same_window_recovery(self):
+        job, review = self.completed()
+        self.runner.state_path = self.root / "state.json"
+        state = {"version": 1, "files": {}, "feishu": {}, "threads": {}}
+        atomic_json(self.runner.state_path, state)
+        window = job["result"]["archive_window"]
+        version = ["completed", self.now.timestamp() - 7200]
+        atomic_json(self.data / "runs" / job["id"] / "journal.json", {
+            "id": job["id"], "archive_window": window,
+            "items": {"thread:t:1": {"turn_versions": {"a": version}}}})
+        with self.assertRaisesRegex(RunnerError, "未保存"):
+            self.runner.accept(job["id"], review)
+        self.assertFalse((self.data / "weekly-archive.json").exists())
+        self.api.health["weekly_archive"]["journal_recovery"] = True
+        queued = self.runner.queue()
+        self.assertEqual(queued["action"], "reconciling")
+        self.assertEqual(queued["job"]["input"]["retry_of"], job["id"])
+        self.assertEqual(queued["job"]["input"]["until"], self.until)
+        self.assertEqual(self.runner.queue()["action"], "reused")
+        state["threads"]["t"] = {"turns": {"a": version}}
+        atomic_json(self.runner.state_path, state)
+        self.api.jobs[queued["job"]["id"]].update(status="completed", result=job["result"])
+        self.assertEqual(self.runner.queue()["action"], "awaiting_acceptance")
+
+    def test_brief_status_stops_waiting_on_completion_and_never_lists_notes(self):
+        job = self.job("running")
+        job["result"] = {"notes": [{"title": "private"}], "synced": None}
+        self.track(job, pending=["old"])
+        def finish(_):
+            self.api.jobs[job["id"]].update(status="completed")
+        with patch("scripts.weekly_archive.time.sleep", side_effect=finish) as sleep:
+            report = brief_status(self.runner.status(wait=45))
+            sleep.assert_called_once_with(15)
+            self.runner.status(wait=45)
+            sleep.assert_called_once()
+        self.assertEqual(report["saved"], 1)
+        self.assertEqual(report["pending_jobs"], 1)
+        self.assertEqual(report["status"], "completed")
+        self.assertIsNone(report["synced"])
+        self.assertNotIn("private", str(report))
+        self.assertNotIn("old", str(report))
 
     def test_queue_reuses_active_weekly_and_leaves_nonweekly_busy(self):
         job = self.job("running")

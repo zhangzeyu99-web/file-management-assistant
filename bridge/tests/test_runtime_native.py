@@ -152,6 +152,30 @@ class RuntimeNativeTests(unittest.TestCase):
         self.assertTrue(all(a["threadId"] == "thread" and a["hostId"] == "host"
                             and a["maxOutputCharsPerItem"] == 20000 and not a["includeOutputs"] for a in args))
 
+    def test_compact_stubs_retry_same_page_before_consuming_any_messages(self):
+        stub = {"type": "agentMessage", "id": "answer", "truncated": True, "preview": "clipped"}
+        first = turn("a", 120, 130)
+        tail = {**first, "nextItemCursor": "older"}
+        part = {"threadId": "thread", "turnId": "a", "nextItemCursor": None}
+        native = self.paged_native(page([{**first, "items": [stub]}]), page([tail]),
+            {**part, "items": [{**stub, "type": "commandExecution"}]},
+            {**part, "items": [{"type": "userMessage", "text": "原文"}]})
+        got = self.runtime._read_new_turns(native, self.meta, self.state)
+        self.assertTrue(got["complete"])
+        self.assertEqual([i["type"] for i in got["turns"][0]["items"]], ["userMessage", "agentMessage"])
+        args = [c.args[1]["arguments"] for c in native.rpc.request.call_args_list]
+        self.assertEqual([(a.get("itemCursor"), a.get("itemLimit")) for a in args],
+                         [(None, None), (None, 1), ("older", 100), ("older", 4)])
+
+    def test_changed_head_or_unrecoverable_preview_blocks_acceptance(self):
+        stub = {**turn("a", 120, 130), "items": [{"type": "agentMessage", "truncated": True, "preview": "x"}]}
+        for retried in [stub, turn("b", 210, 240)]:
+            native = self.paged_native(page([stub]), page([retried]))
+            got = self.runtime._read_new_turns(native, self.meta, self.state)
+            self.assertFalse(got["complete"])
+            self.assertFalse(got["turns"])
+            self.assertTrue(got["errors"])
+
     def test_command_preview_cutoff_does_not_discard_complete_conversation(self):
         tail = {**turn("answered", 210, 240), "nextItemCursor": "older"}
         command = {"type": "commandExecution", "commandTruncated": True, "command": "PRIVATE [truncated]"}

@@ -11,11 +11,38 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .incremental import atomic_json, writer_lock
+from .incremental import atomic_json, stamp, writer_lock
 
 
 STATE_FILENAME = "weekly-archive.json"
 TIMEZONE = "Asia/Shanghai"
+
+
+def unconfirmed_threads(journal, state):
+    """A directory listing can lose a thread between a model failure and retry."""
+    window = journal.get("archive_window")
+    if not window:
+        return set()
+    missing = set()
+    for key, item in journal["items"].items():
+        if item.get("done") or not key.startswith("thread:"):
+            continue
+        tid = key.split(":", 2)[1]
+        saved = state["threads"].get(tid, {})
+        if saved.get("source_type") == "automation":
+            continue
+        for turn_id, (status, end) in item.get("turn_versions", {}).items():
+            end = stamp(end)
+            if status != "completed" or not 0 < end <= stamp(window["until"]):
+                continue
+            committed = saved.get("turns", {}).get(turn_id)
+            if committed and committed[0] == "completed" and stamp(committed[1]) >= end:
+                continue
+            if end <= stamp(window["since"]) and stamp(saved.get("deferred_turns", {}).get(turn_id)) == end:
+                continue
+            missing.add(tid)
+            break
+    return missing
 
 
 class WeeklyArchiveError(ValueError):

@@ -848,7 +848,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertNotIn("cut", self.state()["threads"]["partial-thread"]["turns"])
         self.assertEqual(len(self.model.prompts), 2)
         payload = json.loads(self.model.prompts[-1].split("<source_material>\n", 1)[1].split("\n</source_material>", 1)[0])
-        self.assertEqual([row["id"] for row in payload["turns"]], ["cut"])
+        self.assertEqual([row["messages"] for row in payload["turns"]], [[{"助手": "RECOVERED_FACT"}]])
         self.assertIn("人工补充", payload["previous_summary"])
 
         retry = self.runtime.retry_job(retry["id"])
@@ -909,7 +909,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(completed["status"], "completed", completed)
         self.assertEqual(len(self.model.prompts), 2, "旧缓存没有恢复轮次的事实，不能据此登记成功")
         payload = json.loads(self.model.prompts[-1].split("<source_material>\n", 1)[1].split("\n</source_material>", 1)[0])
-        self.assertEqual({row["id"] for row in payload["turns"]}, {"ready", "recovering"})
+        self.assertEqual([row["messages"] for row in payload["turns"]],
+                         [[{"助手": "新增已完成事实"}], [{"助手": "RECOVERED_FACT"}]])
         self.assertEqual(set(self.state()["threads"]["changing"]["turns"]), {"ready", "recovering"})
         self.assertEqual(completed["result"]["counts"]["threads"], 1)
         _, journal = self.runtime._journal(job)
@@ -1120,6 +1121,120 @@ class RuntimeTests(unittest.TestCase):
                 runtime.library.refresh()
                 self.assertEqual(runtime.library.overview()["note_count"], before)
                 self.assertEqual(Path(runtime.cfg["state_path"]).read_bytes(), state_before)
+
+    def test_compact_dialog_preserves_roles_order_and_references_without_model_ids(self):
+        from engine.runtime import dialog_material
+        first = turn("turn-private", 100, 110, "第一答")
+        first["items"].insert(0, {"type": "userMessage", "id": "item-private", "text": "问题甲",
+                                 "content": [{"type": "text", "text": "问题甲"}]})
+        newest = turn("last-private", 120, 130, "补充修订")
+        newest["items"].insert(0, {"type": "userMessage", "content": [
+            {"type": "text", "text": "甲"}, {"type": "text", "text": "乙"}], "text": "丙"})
+        raw = dialog_material("测试对话", [newest, first], "旧结论及人工补充")
+        self.assertNotIn("private", raw)
+        self.assertNotIn("INTERNAL_REASONING", raw)
+        content = json.loads(raw)
+        self.assertEqual(content["previous_summary"], "旧结论及人工补充")
+        self.assertEqual(content["turns"][0], {"startedAt": 100, "completedAt": 110,
+                         "messages": [{"用户": "问题甲"}, {"助手": "第一答"}]})
+        self.assertEqual(content["turns"][1]["messages"], [{"用户": "甲"}, {"用户": "乙"},
+                                                          {"用户": "丙"}, {"助手": "补充修订"}])
+
+    def test_dialog_avoids_split_and_counts_only_reported_usage_on_cache_miss(self):
+        cache = self.root / "sample.md"
+        stats = {}
+        text = "首条" + "甲" * 51000 + "末条"
+        with patch.object(self.model, "generate_result", create=True, return_value={
+                "text": "整理完成", "usage": {"input_tokens": 230, "cached_input_tokens": 22,
+                                              "output_tokens": 18, "private": "ignored"}}) as generate:
+            for _ in range(2):
+                self.runtime._generate("整理", text, cache=cache, dialog_usage=stats)
+            self.assertEqual(generate.call_count, 1)
+            self.assertIn(text, generate.call_args.args[0])
+        self.assertEqual(stats["completed_calls"], 1)
+        self.assertEqual(stats["input_tokens"], 230)
+        self.assertEqual(stats["cached_input_tokens"], 22)
+        self.assertEqual(stats["output_tokens_reports"], 1)
+        self.assertNotIn("private", stats)
+
+    def test_weekly_model_outage_pauses_and_retry_recovers_all_remaining_threads(self):
+        from bridge import BridgeError
+        until = datetime.fromisoformat("2026-10-20T19:00:00+08:00").timestamp()
+        self.native.rows = [{"id": str(i), "title": "热血验收方法", "updatedAt": until-1} for i in range(5)]
+        self.native.pages = {str(i): page([turn("turn"+str(i), until-300, until-10)]) for i in range(5)}
+        with patch.object(self.model, "generate", side_effect=BridgeError("model_failed", "故障")) as gen:
+            first = execute_one(self.runtime, self.runtime.create("update", {
+                "weekly_archive": True, "until": "2026-10-20T19:00:00+08:00"}))
+        self.assertEqual(first["status"], "partial", first)
+        self.assertEqual(gen.call_count, 3)
+        self.assertEqual(first["result"]["sources"]["threads"]["unprocessed"], 2)
+        self.assertFalse(self.state()["threads"])
+        next_job = execute_one(self.runtime, self.runtime.retry_job(first["id"]))
+        self.assertEqual(next_job["status"], "completed", next_job)
+        self.assertEqual(len(next_job["result"]["notes"]), 5)
+        self.assertEqual(first["result"]["archive_window"], next_job["result"]["archive_window"])
+
+    def test_weekly_retry_reuses_only_matching_parts_after_post_cutoff_reply(self):
+        from bridge import BridgeError
+        until = datetime.fromisoformat("2026-10-20T19:00:00+08:00").timestamp()
+        self.native.rows = [{"id": "t", "title": "热血验收进度", "updatedAt": until-1}]
+        original = turn("old", until-300, until-10, text="首段材料" + "甲" * 81000 + "末段材料")
+        self.native.pages = {"t": page([original])}
+        with patch.object(self.model, "generate", side_effect=["已提取首段", BridgeError("model_failed", "中断")]):
+            first = execute_one(self.runtime, self.runtime.create("update", {
+                "weekly_archive": True, "until": "2026-10-20T19:00:00+08:00"}))
+        self.assertEqual("partial", first["status"], first)
+        self.native.rows[0]["updatedAt"] = until + 60
+        self.native.pages["t"] = page([turn("future", until+1, until+60, text="下期材料"), original])
+        retry = execute_one(self.runtime, self.runtime.retry_job(first["id"]))
+        self.assertEqual("completed", retry["status"], retry)
+        self.assertEqual(len(self.model.prompts), 2)
+        self.assertIn("末段材料", self.model.prompts[0])
+        self.assertIn("已提取首段", self.model.prompts[1])
+        self.assertNotIn("下期材料", "".join(self.model.prompts))
+        self.assertEqual(set(self.state()["threads"]["t"]["turns"]), {"old"})
+
+    def test_weekly_retry_discards_parts_when_eligible_turn_changes(self):
+        from bridge import BridgeError
+        until = datetime.fromisoformat("2026-10-20T19:00:00+08:00").timestamp()
+        self.native.rows = [{"id": "t", "title": "热血验收进度", "updatedAt": until-1}]
+        self.native.pages = {"t": page([turn("old", until-300, until-10, text="甲" * 81000)])}
+        with patch.object(self.model, "generate", side_effect=["过期提取结果", BridgeError("model_failed", "中断")]):
+            first = execute_one(self.runtime, self.runtime.create("update", {
+                "weekly_archive": True, "until": "2026-10-20T19:00:00+08:00"}))
+        self.assertEqual("partial", first["status"], first)
+        self.native.rows[0]["updatedAt"] = until + 60
+        self.native.pages["t"] = page([turn("old", until-300, until-5, text="修订版" + "乙" * 81000)])
+        retry = execute_one(self.runtime, self.runtime.retry_job(first["id"]))
+        self.assertEqual("completed", retry["status"], retry)
+        self.assertEqual(len(self.model.prompts), 3)
+        self.assertIn("修订版", self.model.prompts[0])
+        self.assertNotIn("过期提取结果", "".join(self.model.prompts))
+
+    def test_weekly_retry_recovers_unlisted_thread_only_by_verified_journal_identity(self):
+        from bridge import BridgeError
+        until = datetime.fromisoformat("2026-10-20T19:00:00+08:00").timestamp()
+        row = {"kind": "codex", "id": "t", "title": "热血验收进度", "updatedAt": until-1}
+        self.native.rows = [row]
+        self.native.pages = {"t": page([turn("old", until-300, until-10)])}
+        with patch.object(self.model, "generate", side_effect=BridgeError("model_failed", "中断")):
+            first = execute_one(self.runtime, self.runtime.create("update", {
+                "weekly_archive": True, "until": "2026-10-20T19:00:00+08:00"}))
+        self.assertEqual("partial", first["status"])
+        self.native.rows = []
+        self.native.pages["t"]["thread"] = {**row, "id": "wrong"}
+        failed = execute_one(self.runtime, self.runtime.retry_job(first["id"]))
+        self.assertEqual("partial", failed["status"])
+        self.assertTrue(failed["result"]["checkpoint_debt"])
+        self.assertFalse(self.model.prompts)
+        self.native.pages["t"]["thread"] = row
+        self.native.rows = [{**row, "id": "unrelated"}]
+        retry = execute_one(self.runtime, self.runtime.create("update", {
+            **first["input"], "retry_of": first["id"], "journal_recovery": True}))
+        self.assertEqual("completed", retry["status"], retry)
+        self.assertEqual(set(self.state()["threads"]["t"]["turns"]), {"old"})
+        self.assertEqual({tid for tid, cursor in self.native.reads}, {"t"})
+        self.assertEqual(len(self.model.prompts), 1)
 
     def test_weekly_freezes_sources_and_leaves_later_turns_for_next_window(self):
         until = datetime.fromisoformat("2026-10-20T19:00:00+08:00").timestamp()

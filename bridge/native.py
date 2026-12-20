@@ -164,6 +164,12 @@ def decode_tool_result(result: dict[str, Any]) -> dict[str, Any]:
     raise BridgeError("protocol_error", "原生工具没有返回结构化读取结果。")
 
 
+def clipped_items(items):
+    """A successful desktop response can still contain compact preview stubs."""
+    return any(isinstance(item, dict) and item.get("truncated") is True
+               and isinstance(item.get("preview"), str) for item in items)
+
+
 class NativeCodexBridge:
     """Only the public, read-only desktop history tools are exposed.
 
@@ -307,6 +313,10 @@ class NativeCodexBridge:
                     on_page()
                 try:
                     part = self.call("read_thread", {**args, "itemCursor": cursor})
+                    if part.get("threadId") != thread_id or part.get("turnId") != turn["id"]:
+                        raise BridgeError("protocol_error", "分段正文与请求的对话或轮次不一致。")
+                    if clipped_items(part["items"]):
+                        raise BridgeError("native_oversized", "轮次分段仅返回截断预览，未取得完整正文。")
                     break
                 except BridgeError as error:
                     if error.code not in {"native_oversized", "native_read_failed"}:
@@ -315,8 +325,6 @@ class NativeCodexBridge:
                     if limit is None:
                         raise
                     args["itemLimit"] = limit
-            if part.get("threadId") != thread_id or part.get("turnId") != turn["id"]:
-                raise BridgeError("protocol_error", "分段正文与请求的对话或轮次不一致。")
             envelope = {key: value for key, value in part.items() if key not in {"items", "nextItemCursor"}}
             if not part["items"] or coverage_flags(envelope)["partial"]:
                 raise BridgeError("protocol_error", "分段正文为空或不完整。")
