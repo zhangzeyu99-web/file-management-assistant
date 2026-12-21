@@ -276,6 +276,7 @@ export default function Workspace() {
       if (!active) return;
       try {
         const saved = JSON.parse(localStorage.getItem(STORAGE) || "{}");
+        if (Array.isArray(saved.readIds)) setReadIds(saved.readIds.filter((id: unknown) => typeof id === "string").slice(0, 5));
         if (Array.isArray(saved.selected)) setSelected(saved.selected);
         if (Array.isArray(saved.basketScope)) setBasketScope(saved.basketScope);
         if (typeof saved.query === "string") setQuery(saved.query);
@@ -332,10 +333,10 @@ export default function Workspace() {
     try {
       localStorage.setItem(STORAGE, JSON.stringify({
         selected: selected.map(item => ({ id: item.id, note_id: item.note_id, title: item.title, section: item.section, project: item.project, relative: item.relative })),
-        query, request, target, contextId, basketScope, answers: answers.current,
+        query, request, target, contextId, basketScope, readIds, answers: answers.current,
       }));
     } catch { /* Backend jobs do not depend on browser storage quota. */ }
-  }, [selected, query, request, target, contextId, basketScope, answerId, projectAnswerId, ready]);
+  }, [selected, query, request, target, contextId, basketScope, readIds, answerId, projectAnswerId, ready]);
   function saveDraft(title: string, text: string, id = "") {
     try {
       if (title || text) sessionStorage.setItem(DRAFT, JSON.stringify({title, text, id}));
@@ -601,7 +602,8 @@ export default function Workspace() {
   const searchChanged = Boolean(search && answerId && answers.current[search.query]?.scope !== answerScope(searchView.evidence));
   const projectChanged = Boolean(projectAnswer && (projectAnswer.version !== (overview.refreshed_at || overview.synced_at || "")
     || projectAnswer.scope !== answerScope(projectView.evidence)));
-  const recentReads = readIds.map(id => index.entries.find(item => (item.note_id || item.id) === id))
+  const recentReads = [...new Set(readIds.map(id => overview.note_aliases?.[id] || id))]
+    .map(id => index.entries.find(item => (item.note_id || item.id) === id))
     .filter((item): item is typeof index.entries[number] => Boolean(item));
   const resumeNote = recentReads[0] || index.entries[0];
   const resumeProject = resumeNote && allProjects.find(item => item.title === resumeNote.group);
