@@ -15,9 +15,10 @@ export type UpdateNote = { id: string; title: string };
 
 function jobTime(job: UpdateJob) {
   const value = job.created_at ?? job.updated_at;
-  if (typeof value === "number") return value;
-  if (typeof value !== "string") return 0;
-  return /^\d+$/.test(value) ? Number(value) : Date.parse(value) || 0;
+  if (value == null) return 0;
+  const stamp = Number(value);
+  if (Number.isFinite(stamp)) return stamp < 1e12 ? stamp * 1000 : stamp;
+  return Date.parse(String(value)) || 0;
 }
 
 export function latestUpdateAttempt(job: UpdateJob, jobs: UpdateJob[]) {
@@ -98,14 +99,60 @@ function savedNotes(values: unknown): UpdateNote[] {
   return notes;
 }
 
+// Only a later, whole weekly check can retire an old thread coverage warning.
+// Never hide permission, file, model, delivery or synchronisation failures.
+function latestCheck(jobs: UpdateJob[]) {
+  return jobs.filter(job => {
+    const r = record(job.result);
+    return job.kind === "update" && job.status === "completed" && record(job.input).weekly_archive &&
+      !r.partial && !r.sync_pending && !job.error && !r.failure &&
+      Array.isArray(r.checkpoint_debt) && !r.checkpoint_debt.length &&
+      Array.isArray(r.deferred) && Array.isArray(r.errors) && !r.errors.length &&
+      record(record(r.sources).threads).status === "checked";
+  }).sort((a,b) => jobTime(b) - jobTime(a))[0];
+}
+
 export function updateJobView(job: UpdateJob, jobs: UpdateJob[], notes?: readonly (UpdateNote | string)[]) {
   const active = !["completed", "partial", "failed", "cancelled"].includes(job.status);
   const result = record(job.result), view = updateResultView(result, { active });
   const latest = latestUpdateAttempt(job, jobs);
-  const errors = view.errors.length ? view.errors : result.failure ? [result.failure] : job.error ? [{ source: "整理任务", error: job.error }] : [];
-  const outstanding = (Array.isArray(result.outstanding) ? result.outstanding : []).map(record);
+  const allErrors = view.errors.length ? view.errors : result.failure ? [result.failure] : job.error ? [{ source: "整理任务", error: job.error }] : [];
+  const original = (Array.isArray(result.outstanding) ? result.outstanding : []).map(record);
   const codes = (item: RecordValue) => [...(Array.isArray(item.turns) ? item.turns : []), ...(Array.isArray(item.reasons) ? item.reasons : [])]
     .map(value => String(record(value).reason_code || ""));
+  const check = latestCheck([...jobs, job]);
+  const rechecked = !!check && jobTime(job) > 0 && jobTime(check) > jobTime(job);
+  const skippedCodes = new Set(["interrupted", "cancelled", "canceled", "failed_turn", "failed"]);
+  const laterCodes = new Set(["running", "queued"]);
+  const readCodes = new Set(["pagination_incomplete", "truncated_page", "truncated", "read_limit", "invalid_metadata"]);
+  let skipped = 0, later = 0, reviewed = 0;
+  const outstanding = original.flatMap(item => {
+    const values = [...(Array.isArray(item.turns) ? item.turns : []), ...(Array.isArray(item.reasons) ? item.reasons : [])];
+    const keep = values.filter(value => {
+      const row = record(value);
+      const code = String(row.reason_code || row.status || "");
+      if (skippedCodes.has(code)) { skipped++; return false; }
+      if (laterCodes.has(code)) { later++; return false; }
+      if (rechecked && readCodes.has(code)) { reviewed++; return false; }
+      return true;
+    });
+    if (!values.length || keep.length === values.length) return [item];
+    if (!keep.length) return [];
+    return [{ ...item, turns: keep, reasons: [], reason: String(record(keep[0]).reason || "部分对话内容未读完。") }];
+  });
+  const errors = allErrors.filter(error => {
+    const item = record(error);
+    const code = String(item.error_code || record(item.error_detail).code || "");
+    if (skippedCodes.has(code) && code !== "failed") { skipped++; return false; }
+    const readFailure = code === "native_oversized" || (!code && nativeReadLimit(error)) ||
+      (["native_read","native_read_failed"].includes(code) && original.some(o =>
+        o.thread_id && o.thread_id === item.thread_id && codes(o).some(c => readCodes.has(c))));
+    if (rechecked && readFailure && !/权限|拒绝|登录|denied/i.test(errorMessage(error)) &&
+      !/denied|permission|auth/.test(String(record(item.error_detail).code))) { reviewed++; return false; }
+    return true;
+  });
+  const deferred = check?.id === job.id && Array.isArray(result.deferred)
+    ? result.deferred.map(item => ({ title: sourceLabel(record(item).title), count: Number(record(item).count) || 1 })) : [];
   const waitForSource = new Set(["running", "queued", "interrupted", "cancelled", "failed_turn", "read_limit"]);
   const nonRetryable = (item: RecordValue) => codes(item).length > 0 && codes(item).every(code => waitForSource.has(code));
   const pending: PendingItem[] = [...errors.map(updatePendingItem), ...outstanding.filter(item => !errors.some(error => {
@@ -122,11 +169,16 @@ export function updateJobView(job: UpdateJob, jobs: UpdateJob[], notes?: readonl
     return {source: sourceLabel(item.title), reason, action};
   })];
   const scopes = record(result.sources), threads = record(scopes.threads);
+  const inactive = !active && !errors.length && !outstanding.length && !result.sync_pending &&
+    !result.failure && !job.error && !Number(threads.metadata_gap) &&
+    ![scopes.files, scopes.feishu, scopes.threads].some(value => ["failed", "unavailable", "not_connected"].includes(String(record(value).status))) &&
+    (skipped + later + reviewed > 0);
+  const auto = deferred.length > 0 || (inactive && later > 0 && !rechecked);
   const coverage: string[] = [];
   if (typeof threads.historical_gap === "number" && threads.historical_gap > 0) coverage.push(`${threads.historical_gap} 条基线前历史对话未纳入本轮，仍保留历史缺口。`);
-  if (typeof threads.pending === "number" && threads.pending > 0) coverage.push(`${threads.pending} 个轮次仍在执行或未读完，留待后续补充。`);
+  if (!inactive && typeof threads.pending === "number" && threads.pending > 0) coverage.push(`${threads.pending} 个轮次仍在执行或未读完，留待后续补充。`);
   if (typeof threads.metadata_gap === "number" && threads.metadata_gap > 0) coverage.push(`${threads.metadata_gap} 条对话的来源信息不完整，仍待核实。`);
-  if (threads.status && !["checked", "disabled", "not_selected"].includes(String(threads.status)) && !coverage.length) coverage.push("对话来源尚未完整覆盖。");
+  if (!inactive && threads.status && !["checked", "disabled", "not_selected"].includes(String(threads.status)) && !coverage.length) coverage.push("对话来源尚未完整覆盖。");
   const previous = jobs.filter(item => item.id !== job.id && jobTime(item) < jobTime(job) && latestUpdateAttempt(item, [...jobs, job]).id === latest.id)
     .sort((a, b) => jobTime(b) - jobTime(a))[0];
   const previousIds = new Set(savedNotes(record(previous?.result).notes).map(note => note.id).filter(Boolean));
@@ -136,6 +188,9 @@ export function updateJobView(job: UpdateJob, jobs: UpdateJob[], notes?: readonl
   const hasSaved = view.noteCount > 0 || current.length > 0;
   const unfinished = ["partial", "failed", "cancelled"].includes(job.status) || result.partial === true;
   const summary = active ? "正在整理，已保存的成果可先查看。"
+    : job.status === "cancelled" ? "已取消，保留当时的处理记录。"
+    : inactive ? reviewed || rechecked ? "后续周归档已复查对话，当前缺页见自动跟进。" :
+      later ? "进行中的对话，完成后再整理。" : "未完成的对话轮次已跳过，无需重试。"
     : pending.length ? `${hasSaved ? "已保存成果" : "本次整理未完成"}，另有 ${pending.length} 项待补。`
     : unfinished ? typeof threads.pending === "number" && threads.pending > 0
       ? `${hasSaved ? "已保存成果" : "尚未生成笔记"}，${threads.pending} 个对话轮次待补。`
@@ -144,8 +199,8 @@ export function updateJobView(job: UpdateJob, jobs: UpdateJob[], notes?: readonl
   const retryableErrors = errors.some(error => userIssue(record(error).error_detail || error).retryable);
   const retryBlocked = (errors.length > 0 && !retryableErrors && !outstanding.some(item => !nonRetryable(item))) ||
     (!errors.length && outstanding.length > 0 && outstanding.every(nonRetryable));
-  return { ...view, errors, latest, superseded: latest.id !== job.id, active, pending, coverage, notes: current,
-    summary, canRetry: !active && ["partial", "failed", "cancelled"].includes(job.status) && !retryBlocked,
+  return { ...view, errors, inactive, skipped, deferred, auto, latest, superseded: latest.id !== job.id, active, pending, coverage, notes: current,
+    summary, canRetry: !active && !inactive && ["partial", "failed"].includes(job.status) && !retryBlocked,
     retryLabel: result.sync_pending ? "重试同步" : "重试未完成来源",
     retryHint: errors.some(nativeReadLimit) ? "已保存和仅登记项会跳过；重试不会解除原生读取限制。" : "已保存和仅登记项会跳过。" };
 }
@@ -206,9 +261,10 @@ export async function submitSummarySelection<T extends { id: string }>(
 export function updateStatusText(job: UpdateJob, jobs: UpdateJob[] = [], view = updateJobView(job, jobs)): string {
   if (view.superseded) return "已补跑";
   if (view.active) return job.status === "queued" ? "等待执行" : "正在整理";
+  if (job.status === "cancelled") return "已取消";
+  if (view.inactive) return view.auto ? "等待对话完成" : view.skipped && !view.deferred.length ? "已跳过无效轮次" : "已复查";
   if (view.pending.length) return `${view.pending.length} 项待补`;
   if (job.status === "completed") return "已完成";
-  if (job.status === "cancelled") return "已取消";
   if (job.status === "failed") return "执行失败";
   const rounds = record(record(record(job.result).sources).threads).pending;
   return typeof rounds === "number" && rounds > 0 ? `${rounds} 个轮次待补` : "来源覆盖待补";

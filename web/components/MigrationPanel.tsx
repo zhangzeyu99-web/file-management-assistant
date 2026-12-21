@@ -18,20 +18,20 @@ type MigrationStatus = {
   can_export: boolean; online: boolean; import_limit_bytes?: number; export_limit_bytes?: number;
 };
 type ExportJob = {
-  id: string; kind?: string; status: string; stage?: string; error?: string; error_detail?: unknown;
-  result?: { download_url?: string; filename?: string; message?: string; failure?: unknown };
+  id: string; kind?: string; status: string; updated_at?: string | number; stage?: string; error?: string; error_detail?: unknown;
+  result?: { expires_at?: number; download_url?: string; filename?: string; message?: string; failure?: unknown };
 };
 type Preview = {
   upload_id: string; destination: string; ready: boolean; warnings?: string[];
-  summary: { vault_files: number; notes: number; files: number; threads: number; feishu: number };
+  summary: { vault_files: number; notes: number; other_notes?: number; files: number; threads: number; feishu: number };
 };
 type Operation = {
   status: string; stage?: string; error?: string; error_detail?: unknown;
-  result?: { activated?: boolean; config_path?: string; vault?: string; note_count?: number };
+  result?: { activated?: boolean; config_path?: string; vault?: string; note_count?: number; summary?: Preview["summary"] };
 };
 type Props = {
   mode?: string; online?: boolean; setupRequired?: boolean; exportJobId?: string;
-  onActivated: (noteCount?: number) => Promise<void>;
+  onActivated: (noteCount?: number, summary?: Preview["summary"]) => Promise<void>;
   onJobsChanged: () => Promise<unknown>;
 };
 
@@ -209,7 +209,7 @@ export default function MigrationPanel({ mode, online, setupRequired, exportJobI
         if (next.status === "completed") {
           setPhase("done");
           if (next.result?.activated && activated.current !== operationId) {
-            await callbacks.current.onActivated(next.result.note_count);
+            await callbacks.current.onActivated(next.result.note_count, next.result.summary);
             activated.current = operationId;
             remember(OPERATION_KEY, "");
             remember(EXPORT_KEY, "");
@@ -243,8 +243,20 @@ export default function MigrationPanel({ mode, online, setupRequired, exportJobI
 
   const cloud = (status?.mode || mode) === "cloud";
   const connected = online ?? status?.online ?? false;
-  const exportActive = Boolean(exportId && (!exportJob || !TERMINAL.has(exportJob.status)));
-  const exportLink = exportJob?.status === "completed" ? downloadUrl(exportJob.result?.download_url) : "";
+  const currentExport = exportJob?.id === exportId ? exportJob : null;
+  const exportActive = !!currentExport && !TERMINAL.has(currentExport.status);
+  const checkingExport = !!exportId && !currentExport && !exportError;
+  const [expiredId, setExpiredId] = useState("");
+  const expires = cloud ? currentExport?.result?.expires_at : undefined;
+  useEffect(() => {
+    if (!expires || !exportId) return;
+    const timer = setTimeout(() => setExpiredId(exportId), Math.max(0, expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [expires, exportId]);
+  const expired = Boolean(exportId && (expiredId === exportId || (expires && Date.now() >= expires)));
+  const exportLink = !expired && currentExport?.status === "completed" ? downloadUrl(currentExport.result?.download_url) : "";
+  const stamp = currentExport?.updated_at;
+  const generated = stamp && new Date(typeof stamp === "number" && stamp < 1e12 ? stamp * 1000 : stamp).toLocaleString("zh-CN",{hour12:false});
   const importing = phase === "committing" || phase === "importing";
   const activationPending = operation?.status === "failed" && operation.result?.activated === false;
   const importFailed = operation?.status === "failed" && !activationPending;
@@ -275,7 +287,10 @@ export default function MigrationPanel({ mode, online, setupRequired, exportJobI
       link.href = exportLink;
       link.download = exportJob?.result?.filename || "知识工作台迁移包.zip";
       document.body.appendChild(link); link.click(); link.remove();
-    } catch (cause) { setExportError(cause); }
+    } catch (cause) {
+      if (responseStatus(cause) === 410) setExpiredId(exportId);
+      else setExportError(cause);
+    }
     finally { setDownloading(false); }
   }
 
@@ -408,11 +423,18 @@ export default function MigrationPanel({ mode, online, setupRequired, exportJobI
         <div className="migration-section-title"><ArrowDownToLine size={22} /><h2 id="migration-export-title">导出迁移包</h2></div>
         <p className="migration-description">保存笔记、附件和已整理记录。导入后跳过已处理资料。</p>
         {!status?.configured && status && <p className="migration-hint">这台电脑尚未导入知识库，导入后即可备份。</p>}
-        {status?.configured && !connected && <p className="migration-waiting"><Clock3 size={16} />{cloud ? "保存资料的电脑未连接。到那台电脑双击“打开工作台.cmd”，保持窗口运行，导出会自动继续。" : "本机整理服务未运行。双击“打开工作台.cmd”并保持窗口运行，导出会自动继续。"}</p>}
-        {!exportActive && <button className={exportLink ? "secondary-button" : "primary-button"} disabled={!status || !status.can_export || exportBusy || importing} onClick={() => void beginExport()}>{exportBusy ? <Loader2 size={16} className="spin" /> : <ArrowDownToLine size={16} />}{exportLink ? "重新导出" : exportJob?.status === "failed" || exportJob?.status === "partial" ? "重新导出迁移包" : "导出迁移包"}</button>}
-        {exportActive && <div className="migration-progress" role="status"><div><Loader2 size={18} className="spin" /><strong>{!connected || exportJob?.status === "queued" ? "等待本机准备迁移包" : exportJob?.stage || "正在准备迁移包"}</strong></div><p>完成后会在这里出现下载按钮。</p><button className="text-button" disabled={exportBusy} onClick={() => void cancelExport()}>取消导出</button></div>}
-        {exportLink && <div className="migration-success" role="status"><div><CheckCircle2 size={20} /><strong>迁移包已准备好</strong></div><button className="primary-button" disabled={downloading} onClick={() => void downloadExport()}>{downloading ? <Loader2 size={17} className="spin" /> : <ArrowDownToLine size={17} />}{downloading ? "正在检查下载" : "下载迁移包"}</button></div>}
-        {exportJob?.status === "completed" && !exportLink && <RecoveryNotice error="迁移包没有可用下载地址，请重新导出。" context="migration-export" />}
+        {checkingExport && <p role="status">正在核对上次备份…</p>}
+        {status?.configured && !connected && !checkingExport && !exportActive && !exportLink &&
+          <p className="migration-waiting"><Clock3 size={16} />保存资料的电脑未连接。双击“打开工作台.cmd”后才能生成新备份。</p>}
+        {!checkingExport && !exportActive && <button className={exportLink ? "secondary-button" : "primary-button"} disabled={!status || !status.can_export || exportBusy || importing} onClick={() => void beginExport()}>{exportBusy ? <Loader2 size={16} className="spin" /> : <ArrowDownToLine size={16} />}{exportLink || expired ? "重新导出" : exportJob?.status === "failed" || exportJob?.status === "partial" ? "重新导出迁移包" : "导出迁移包"}</button>}
+        {exportActive && <div className="migration-progress" role="status"><div><Loader2 size={18} className="spin" /><strong>{!connected || exportJob?.status === "queued" ? "等待本机准备迁移包" : exportJob?.stage || "正在准备迁移包"}</strong></div><p>{connected ? "完成后可在此下载。" : "请在保存资料的电脑双击“打开工作台.cmd”，已提交的导出会继续。"}</p><button className="text-button" disabled={exportBusy} onClick={() => void cancelExport()}>取消导出</button></div>}
+        {exportLink && <div className="migration-success" role="status"><div><CheckCircle2 size={20} /><strong>迁移包已准备好</strong></div>
+          {generated && <p>生成于 {generated}</p>}
+          {expires && <p>下载有效期至 {new Date(expires).toLocaleString("zh-CN",{hour12:false})}</p>}
+          {!connected && <p>这是上次备份。生成新备份前请连接保存资料的电脑。</p>}
+          <button className="primary-button" disabled={downloading} onClick={() => void downloadExport()}>{downloading ? <Loader2 size={17} className="spin" /> : <ArrowDownToLine size={17} />}{downloading ? "正在检查下载" : "下载迁移包"}</button></div>}
+        {expired && <p className="migration-hint" role="status">上次备份的下载链接已过期，请重新导出。</p>}
+        {currentExport?.status === "completed" && !expired && !exportLink && <RecoveryNotice error="迁移包没有可用下载地址，请重新导出。" context="migration-export" />}
         {["failed", "partial"].includes(exportJob?.status || "") && <RecoveryNotice error={exportJob?.error_detail || exportJob?.result?.failure || exportJob?.error || exportJob?.result?.message || "迁移包未生成完成，请重新导出。"} context="migration-export" />}
         {exportJob?.status === "cancelled" && <p className="migration-hint" role="status">导出已取消。</p>}
         {Boolean(exportError) && <RecoveryNotice error={exportError} context="migration-export" onRetry={() => setRefreshKey(value => value + 1)} retryLabel="重新检查导出进度" />}
@@ -439,7 +461,7 @@ export default function MigrationPanel({ mode, online, setupRequired, exportJobI
             {!preview && <button className="secondary-button" disabled={transferring || !destination.trim()} onClick={() => void refreshPreview()}>检查存放位置</button>}
           </>}
           {preview && !importFailed && !importing && phase !== "done" && <>
-            <dl className="migration-summary"><div><dt>知识笔记</dt><dd>{preview.summary.notes}<span>篇</span></dd></div><div><dt>已处理来源</dt><dd>{sourceCount}<span>条</span></dd></div></dl>
+            <dl className="migration-summary"><div><dt>{preview.summary.other_notes == null ? "笔记文件" : "知识笔记"}</dt><dd>{preview.summary.notes}<span>篇</span></dd></div>{preview.summary.other_notes != null && <div><dt>历史及其他文档</dt><dd>{preview.summary.other_notes}<span>篇</span></dd></div>}<div><dt>已处理来源</dt><dd>{sourceCount}<span>条</span></dd></div></dl>
             <p className="migration-hint">文件 {preview.summary.files} · 对话 {preview.summary.threads} · 飞书 {preview.summary.feishu}，沿用已有整理记录。</p>
             {(preview.warnings || []).length > 0 && <ul className="migration-warnings">{preview.warnings?.map((warning, index) => <li key={index}>{warning}</li>)}</ul>}
             <div className="migration-commit">{commitUncertain && <p role="status">尚未确认本次导入结果。请检查同一次请求，不要重新选择迁移包。</p>}<button className="primary-button" disabled={transferring || !destination.trim()} onClick={() => void (destinationChanged ? refreshPreview() : commitImport())}>{destinationChanged ? "检查新位置" : commitUncertain ? "检查本次导入请求" : activationPending ? "重试启用工作台" : "导入并使用"}{!destinationChanged && <ArrowRight size={16} />}</button><p>{activationPending ? "资料已经恢复，重试只会继续启用，不会重复导入。" : "恢复完成后切换到新库，不覆盖原有资料。"}</p></div>

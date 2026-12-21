@@ -55,7 +55,7 @@ test("repeating a search reads results and an existing answer without submitting
   const searchCode = ts.transpileModule(page.slice(begin, end) + "\nglobalThis.runSearchTest=runSearch;", {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
   const calls = []; let shown, answerId;
   const context = {useCallback: fn => fn, encodeURIComponent, indexVersion: {current: "v1"}, searchSequence: {current: 0},
-    currentSearch: {}, currentSearchVersion: {}, answers: {current: {合服: {id: "saved", version: "v1:answer-v2"}}},
+    currentSearch: {}, currentSearchVersion: {}, answers: {current: {合服: {id: "saved", version: "v1:answer-v3"}}},
     api: async (path, body) => { calls.push([path, body]); return path.startsWith("search?") ? {query: "合服", items: citations} : {id: "saved"}; },
     createJob: () => {throw new Error("Searching must not start AI generation");}, putJob: job => job,
     setQuery() {}, setSearching() {}, setSearch: value => {shown = value;}, setShowAll() {}, setAnswerError() {}, setAnswerErrorMode() {}, setAnswerId: value => {answerId = value;}, setError() {}};

@@ -166,9 +166,11 @@ test("named unfinished conversations show the real cause without an ineffective 
   const view = updateJobView(job,[]);
   assert.equal(view.errors.length,0);
   assert.equal(view.canRetry,false);
-  assert.deepEqual(view.pending,[{source:"项目甲讨论",reason:"1 个轮次已中断。",action:"继续原对话后再补充，已完成内容保留。"}]);
+  assert.deepEqual(view.pending,[]);
+  assert.equal(view.skipped,1);
+  assert.equal(view.inactive,true);
   const text = renderedText(UpdateResult({job,jobs:[],onOpenJob(){},onRetry(){},onOpenNote(){}}));
-  assert.match(text,/待补 · 1 项项目甲讨论：1 个轮次已中断/);
+  assert.doesNotMatch(text,/待补 ·|继续原对话/);
   assert.doesNotMatch(text,/重试未完成来源/);
   const page = {...job,result:{...job.result,outstanding:[{thread_id:"thread-a",title:"项目甲讨论",reason:"分页读取中断。",reasons:[{reason_code:"pagination_incomplete"}]}]}};
   assert.equal(updateJobView(page,[]).canRetry,true);
@@ -299,4 +301,25 @@ test("mixed failures retain retry only when a temporary failure remains, without
   assert.equal(view.coverage.length, 1);
   assert.equal(view.errors.length, 2);
   assert.deepEqual(result, before);
+});
+test("only a later whole check retires obsolete thread gaps without hiding failures", () => {
+  const old = {id:"a",kind:"update",status:"partial",created_at:100,result:{outstanding:[
+    {thread_id:"x",turns:[{reason_code:"failed_turn"},{reason_code:"truncated"}]},
+    {thread_id:"y",turns:[{reason_code:"cancelled"}]}]}};
+  const checked = {id:"b",kind:"update",status:"completed",created_at:110,input:{weekly_archive:true},
+    result:{deferred:[{title:"旧正文",count:1}],checkpoint_debt:[],sources:{threads:{status:"checked"}},errors:[]}};
+  assert.equal(updateJobView(old,[{...checked,input:{selection:{}}}]).pending.length,1);
+  assert.equal(updateJobView(old,[checked]).canRetry,false);
+  assert.equal(updateJobView(old,[checked]).pending.length,0);
+  assert.equal(updateJobView(checked,[old]).deferred.length,1);
+  const failure={...old,result:{...old.result,errors:[{source:"x",error_code:"permission_denied",error:"权限拒绝"}]}};
+  assert.equal(updateJobView(failure,[checked]).pending.length,1);
+  assert.equal(updateJobView(failure,[checked]).inactive,false);
+  for (const error_code of ["cloud_timeout","save_failed","model_unavailable"]) {
+    const fault={...old,result:{...old.result,errors:[{source:"x",error_code}]}};
+    assert.equal(updateJobView(fault,[checked]).pending.length,1);
+  }
+  const cancelled = {...old,status:"cancelled"};
+  assert.equal(helpers.updateStatusText(cancelled,[]),"已取消");
+  assert.equal(updateJobView(cancelled,[]).canRetry,false);
 });

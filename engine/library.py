@@ -442,10 +442,8 @@ class Library:
             raise ValueError("此资料位于排除目录。")
         return path
 
-    def _read(self, path: Path, relative: str) -> dict[str, Any]:
-        if path.stat().st_size > MAX_NOTE_BYTES:
-            raise ValueError("笔记超过 8 MB，请拆分后建立索引；未截断正文。")
-        markdown = path.read_text(encoding="utf-8-sig")
+    @staticmethod
+    def _header(relative: str, markdown: str):
         indexed_markdown = _without_comments(markdown)
         lines = indexed_markdown.splitlines()
         metadata: dict[str, str] = {}
@@ -460,16 +458,44 @@ class Library:
                     metadata[match[1]] = match[2].strip("'\"")
         title = metadata.get("title") or next(
             (match[2] for line in lines[body_start:] if (match := HEADING.match(line))
-             and len(match[1]) == 1), path.stem
+             and len(match[1]) == 1), PurePosixPath(relative).stem
         )
-        stat = path.stat()
-        modified_at = dt.datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat()
-        note_id = "n_" + _encode(relative)
         root_folder = PurePosixPath(relative).parts[0]
         archived = root_folder == ".source-history" or bool(re.fullmatch(r"90\s*历史", root_folder))
         note_type = metadata.get("type", "").casefold()
         navigation = bool(re.fullmatch(r"00\s*入口", root_folder)) or note_type == "navigation"
         non_evidence = note_type in {"navigation", "template", "answer_archive"}
+        maintenance = navigation or non_evidence or bool(MAINTENANCE.search(title + "/" + relative))
+        return lines, body_start, metadata, title, archived, navigation, note_type, maintenance
+
+    @staticmethod
+    def _category(relative: str, markdown: str, archived: bool, maintenance: bool):
+        parts = PurePosixPath(relative).parts
+        if (archived or maintenance or any(part.startswith(".") for part in parts)
+                or re.fullmatch(r"40\s*日常", parts[0]) or SOURCE_PLACEHOLDER.search(markdown)):
+            return None
+        return {"10 项目": "项目", "20 方法": "方法"}.get(parts[0], "资料")
+
+    @classmethod
+    def bundle_topic(cls, relative: str, content: bytes) -> bool:
+        if len(content) > MAX_NOTE_BYTES:
+            return False
+        try:
+            markdown = content.decode("utf-8-sig")
+        except UnicodeError:
+            return False
+        _, _, _, _, archived, _, _, maintenance = cls._header(relative, markdown)
+        return bool(cls._category(relative, markdown, archived, maintenance))
+
+    def _read(self, path: Path, relative: str) -> dict[str, Any]:
+        if path.stat().st_size > MAX_NOTE_BYTES:
+            raise ValueError("笔记超过 8 MB，请拆分后建立索引；未截断正文。")
+        markdown = path.read_text(encoding="utf-8-sig")
+        indexed_markdown = _without_comments(markdown)
+        lines, body_start, metadata, title, archived, navigation, note_type, maintenance = self._header(relative, markdown)
+        stat = path.stat()
+        modified_at = dt.datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat()
+        note_id = "n_" + _encode(relative)
         note = {
             "id": note_id, "note_id": note_id, "title": title, "relative": relative,
             "path": str(path), "source_path": str(path), "markdown": markdown,
@@ -477,9 +503,8 @@ class Library:
             "source_date": metadata.get("date"),
             "thread_links": _links(indexed_markdown),
             "archived": archived, "navigation": navigation, "type": note_type,
-            "searchable": not (archived or navigation or non_evidence),
-            "maintenance": navigation or non_evidence
-                or bool(MAINTENANCE.search(title + "/" + relative)),
+            "searchable": not (archived or navigation or note_type in {"template", "answer_archive"}),
+            "maintenance": maintenance,
             "passages": [],
         }
         stack: list[tuple[int, str]] = []
@@ -1049,12 +1074,10 @@ class Library:
         """Readable knowledge by subject, without navigation or file receipts."""
         with self._lock:
             result = []
-            categories = {"10 项目": "项目", "20 方法": "方法", "30 资料": "资料"}
             for note in self._notes.values():
                 parts = Path(note["relative"]).parts
-                if (note["archived"] or note["maintenance"] or note["navigation"]
-                        or not parts or parts[0] not in categories
-                        or SOURCE_PLACEHOLDER.search(note["markdown"])):
+                category = self._category(note["relative"], note["markdown"], note["archived"], note["maintenance"])
+                if not category:
                     continue
                 body = _without_comments(note["markdown"]).strip()
                 body = re.sub(r"\A---\s*\n.*?\n---\s*", "", body, count=1, flags=re.S)
@@ -1062,10 +1085,10 @@ class Library:
                 intro = next((block for block in paragraphs if block and not block.startswith(("#", "|", "[["))), "")
                 passages = note.get("passages", [])
                 project = next((p["project"] for p in passages if p.get("project") and p["project"] != "其他资料"), "")
-                group = parts[1] if len(parts) > 2 else project or "其他资料"
+                group = (parts[1] if len(parts) > 2 else project or "其他资料") if parts[0] in {"10 项目", "20 方法", "30 资料"} else "其他资料"
                 result.append({**{key: copy.deepcopy(note[key]) for key in
                     ("id", "note_id", "title", "relative", "date", "modified_at")},
-                    "category": categories[parts[0]], "group": group, "project": project or group,
+                    "category": category, "group": group, "project": project or group,
                     "excerpt": _display(intro, 140)})
             result.sort(key=lambda item: (item["category"], item["group"].casefold(), item["title"].casefold()))
             return result

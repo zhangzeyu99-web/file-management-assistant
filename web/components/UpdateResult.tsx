@@ -34,8 +34,13 @@ export default function UpdateResult({ job, jobs, notes, historical = [], unavai
       <details className="scope-details"><summary>查看当时记录</summary><p className="muted">当时保存 {view.noteCount} 篇笔记、{view.errors.length} 项未完成；当前情况请查看最新结果。</p>{history}{technical}</details>
     </div>;
   }
-  return <div className="update-result">{(view.active || (!view.pending.length && (!view.notes.length || job.status !== "completed"))) && <p role="status">{view.summary}</p>}
-    {problems.length > 0 && <section className="written-notes pending-items">
+  return <div className="update-result">{(job.status === "cancelled" || view.active || (!view.pending.length && (!view.notes.length || job.status !== "completed"))) && <p role="status">{view.summary}</p>}
+    {view.skipped > 0 && !view.summary.includes("已跳过") && <p className="muted">已跳过 {view.skipped} 个中断、取消或失败的轮次。</p>}
+    {view.deferred.length > 0 && <section className="written-notes"><h3>自动跟进</h3>
+      {view.deferred.map((gap, i) => <p key={i}>{gap.title} · {gap.count} 轮正文缺页</p>)}
+      <p className="muted">下次周归档自动重查，其他笔记照常更新。</p>
+    </section>}
+    {job.status !== "cancelled" && problems.length > 0 && <section className="written-notes pending-items">
       <h3>待补 · {problems.length} 项</h3>{problems.slice(0, 3)}
       {problems.length > 3 && <details><summary>查看其余 {problems.length - 3} 项</summary>{problems.slice(3)}</details>}
     </section>}

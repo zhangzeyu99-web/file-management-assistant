@@ -132,4 +132,4 @@ class Cloud:
                 not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.zip", result["filename"]) or
                 result.get("size") != size or not result.get("download_url")):
             raise RuntimeError("线上未确认完整迁移包，请重试")
-        return {key: result[key] for key in ("filename", "size", "download_url")}
+        return {key: result[key] for key in ("filename", "size", "download_url", "expires_at") if key in result}

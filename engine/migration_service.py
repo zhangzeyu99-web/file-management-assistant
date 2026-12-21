@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .migration import (CONFIG_LIST_PATHS, CONFIG_PATHS, MigrationError, PathMappings,
                         import_bundle, inspect_bundle)
+from .library import Library, MAX_NOTE_BYTES
 from .settings import ROOT, load_settings, validate_startup
 from .user_errors import record_diagnostic, user_error
 
@@ -217,8 +218,13 @@ class MigrationService:
             with zipfile.ZipFile(row["path"]) as archive:
                 state = json.loads(archive.read("checkpoint.json").decode("utf-8"))
                 names = archive.namelist()
+                docs = [item for item in archive.infolist()
+                        if item.filename.startswith("vault/") and item.filename.lower().endswith(".md")]
+                notes = sum(Library.bundle_topic(item.filename[6:], archive.read(item))
+                            for item in docs if item.file_size <= MAX_NOTE_BYTES
+                            and not item.filename.startswith(("vault/.", "vault/90 历史/")))
             summary = {"vault_files": sum(name.startswith("vault/") for name in names),
-                       "notes": sum(name.startswith("vault/") and name.lower().endswith(".md") for name in names),
+                       "notes": notes, "other_notes": len(docs) - notes,
                        **{key: len(state[key]) for key in ("files", "threads", "feishu")}}
             warnings = ["原电脑的外部资料文件不会随包复制；已保留总结和增量记录，来源目录已映射到新电脑。",
                         "飞书、模型和线上服务需要在新电脑重新授权；导入不会连接旧云端队列。"]
@@ -325,7 +331,8 @@ class MigrationService:
                 runtime = self._activate(imported["config"])
                 self.operations[operation_id].update(status="completed", stage="已导入并启用",
                     result={"activated": True, "config_path": imported["config"], "vault": imported["vault"],
-                            "note_count": runtime.library.overview()["note_count"]})
+                            "note_count": runtime.library.overview()["knowledge_count"],
+                            "summary": row["plan"]["summary"]})
             try:
                 row["path"].unlink(missing_ok=True)
             except OSError:

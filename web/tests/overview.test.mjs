@@ -42,3 +42,14 @@ test("answer identity distinguishes requests, runtime reports and historical cac
   assert.equal(answerModelLabel({ model: { ...model, requested: null, reported: "C:/private.log" } }),
     "Codex CLI · 默认模型，实际型号未返回");
 });
+
+test("a checked seventh result replaces the automatic set, including after reopening its note", async () => {
+  const { searchEvidence, answerScope } = await import("../lib/overview.ts");
+  const rows = Array.from({length:9},(_,i)=>({id:"p"+i,note_id:"n"+i,title:"题目"+i}));
+  const chosen=searchEvidence(rows,[rows[6],{id:"other",title:"其他"}]);
+  assert.deepEqual(chosen.evidence,[rows[6]]);
+  assert.equal(searchEvidence(rows,[{id:"n6",title:"整篇"}]).chosen.length,1);
+  const auto=searchEvidence([rows[0],rows[0],...rows],[]).evidence;
+  assert.deepEqual(auto,rows.slice(0,6));
+  assert.notEqual(answerScope(chosen.evidence),answerScope(auto));
+});

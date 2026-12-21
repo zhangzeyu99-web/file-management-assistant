@@ -173,7 +173,14 @@ async function handler(req:Request) {
         await b.DB.prepare("UPDATE jobs SET status='cancelled',stage='已取消后续处理',active_key=NULL,owner=NULL,updated_at=? WHERE id=? AND status IN ('queued','running')").bind(Date.now(),id).run();
         return json(unpack((await b.DB.prepare("SELECT * FROM jobs WHERE id=?").bind(id).first<Job>())!));
       }
-      return json(unpack(row));
+      const job=unpack(row);
+      if(row.kind==="migration_export" && row.status==="completed" && job.result) {
+        // Older workers did not put the expiry into the job result.
+        const backup=await state("migration:"+row.id);
+        if(backup?.complete) job.result.expires_at=backup.expires_at;
+        else delete job.result.download_url;
+      }
+      return json(job);
     }
     if(path==="agent/heartbeat"&&req.method==="POST") {
       const data=await req.json() as {device?: string; capabilities?: unknown};

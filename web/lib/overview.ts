@@ -48,6 +48,25 @@ export function answerModelLabel(value: unknown) {
 
 type Passage = { id: string; note_id?: string; title: string };
 
+// Selections belong to a search when the hit itself or its parent note matches.
+export function searchEvidence<T extends Passage>(hits: T[], selected: T[]) {
+  const ids = new Set(hits.map(item => item.id));
+  const notes = new Set(hits.map(item => item.note_id || item.id));
+  const chosen = selected.filter(item => ids.has(item.id) || notes.has(item.note_id || item.id));
+  const seen = new Set<string>();
+  const evidence = chosen.length ? chosen : hits.filter(item => {
+    const key = item.note_id || item.id;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 6);
+  return { chosen, evidence };
+}
+
+export function answerScope(items: Passage[]) {
+  return JSON.stringify(items.map(item => item.id));
+}
+
 // A project can contain hundreds of passages but only a handful of notes.
 // Only promote a passage to the whole note within the same curated subject.
 export function projectEvidence<T extends Passage>(passages: T[], topics: Topic[], selected: T[]) {
